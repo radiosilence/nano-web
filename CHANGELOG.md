@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.14
+
+### Changed
+
+- Updated cargo dependencies
+
+### Internal
+
+- **Releases publish to crates.io through trusted publishing.** The publish job exchanges its OIDC identity for a short-lived crates.io token, so no registry credential is stored in the repository.
+
 ## 1.4.13
 
 ### Security
