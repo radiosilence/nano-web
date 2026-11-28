@@ -644,13 +644,15 @@ jobs:
     # Every need having run, not merely not failed: a skipped job is not a
     # failure, and a release without one of its parts is not a release.
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.checks.result == 'success' && needs.container.result == 'success' && needs.image-build.result == 'success' && needs.release-build.result == 'success' && needs.windows.result == 'success' && needs.macos-release.result == 'success' && needs.changes.outputs.release == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    permissions:
+      contents: read
+      id-token: write
     env:
       VERSION: ${{ needs.changes.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: The rest of the release can follow
         env:
-          CARGO_TOKEN: ${{ secrets.CARGO_TOKEN }}
           RELEASE_TOKEN: ${{ secrets.RELEASE_TOKEN }}
         run: |
           # Read without writing a file: `cargo publish` refuses a dirty checkout.
@@ -658,7 +660,7 @@ jobs:
             echo "::error::CHANGELOG.md has no section for $VERSION"
             exit 1
           fi
-          for secret in CARGO_TOKEN RELEASE_TOKEN; do
+          for secret in RELEASE_TOKEN; do
             if [ -z "${!secret}" ]; then
               echo "::error::$secret is not set; the release cannot be published"
               exit 1
@@ -675,8 +677,12 @@ jobs:
         with:
           shared-key: check
           save-if: false
+      # A short-lived token from crates.io's trusted publishing, exchanged for
+      # this workflow's OIDC identity, so no registry secret is kept.
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           if curl -sf https://index.crates.io/na/no/nano-web | grep -q "\"vers\":\"${VERSION}\""; then
             echo "nano-web ${VERSION} is already on crates.io"
