@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `cargo update` moves 17 crate(s) to their newest releases: `anstream`, `anstyle`, `anstyle-parse`, `anstyle-query`, `anstyle-wincon`, `brotli`, `brotli-decompressor`, `cc`, `colorchoice`, `find-msvc-tools`, `http`, `ipnet`, `pin-project-lite`, `rustc-hash`, `rustls`, `windows-link`, `windows-sys`.
