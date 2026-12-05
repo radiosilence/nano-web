@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.15
+
+### Security
+
+- **TLS prefers post-quantum key exchange.** rustls moves to 0.23.48, which always offers the hybrid X25519MLKEM768 group first, so a TLS session with a server that supports it cannot be decrypted later by a quantum computer.
+
+### Internal
+
+- **Cargo dependencies updated.** `cargo update` moves 17 crate(s) to their newest releases: `anstream`, `anstyle`, `anstyle-parse`, `anstyle-query`, `anstyle-wincon`, `brotli`, `brotli-decompressor`, `cc`, `colorchoice`, `find-msvc-tools`, `http`, `ipnet`, `pin-project-lite`, `rustc-hash`, `rustls`, `windows-link`, `windows-sys`.
+
 ## 1.4.14
 
 ### Changed
