@@ -167,6 +167,10 @@ jobs:
               ;;
           esac
           touches() { printf '%s\n' "$files" | grep -E "$1" | grep -qvE '\.md$'; }
+          # A workflow change counts for every job on main, and on a pull request
+          # only for the workflow lint: a full run for every CI edit buys nothing
+          # main's own run does not catch.
+          github='|^\.github/'; [ "${{ github.event_name }}" != pull_request ] || github=
           # Rust source or a manifest changed within twenty lines of a cfg
           # matching $1, before or after.
           near() { git diff -U20 "$base" HEAD -- '*.rs' '*.toml' | grep -E '^[ +-]' | grep -qE "$1"; }
@@ -178,13 +182,13 @@ jobs:
             printf '%s\n' "$files" | sed 's/^/  /'
 
             # Anything cargo compiles or that decides how.
-            touches '^src/|^tests/|^benches/|^examples/|^build\.rs$|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain|^\.github/' || rust=false
+            touches '^src/|^tests/|^benches/|^examples/|^build\.rs$|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain'"$github" || rust=false
             # The image is the musl binaries in a scratch layer. The Rust
             # checks already cover the code, so a pull request builds them and
             # the image only when the recipe changed; main whenever the binary
             # did, since CD ships it.
             if [ "$EVENT" = "pull_request" ] || [ "$rust" = false ]; then
-              touches '^Dockerfile$|^\.github/' || docker=false
+              touches '^Dockerfile$'"$github" || docker=false
             fi
 
             # macOS and Windows runners are slower to come by and slower to
