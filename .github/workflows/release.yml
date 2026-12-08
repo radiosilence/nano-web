@@ -1,6 +1,6 @@
 name: Release
 
-# Opens the release pull request, as `just release` does at a terminal: a
+# Opens the release pull request, as `mise run release` does at a terminal: a
 # branch from main with the version bumped and the changelog fragments turned
 # into the release. Merging that pull request is what publishes it.
 #
@@ -27,6 +27,11 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+env:
+  # A task runs with the tools its job installed, never installing the rest
+  # of mise.toml on the way.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
+
 jobs:
   release:
     name: Open the release pull request
@@ -48,7 +53,7 @@ jobs:
       # Rust and just from .mise.toml, as a contributor's terminal has them.
       - uses: jdx/mise-action@9149ea85001c7435d5a66bb127d6a1b6227cb0a5 # v5.0.0
         with:
-          install_args: rust just
+          install_args: rust
       - name: Release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
@@ -57,4 +62,4 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          just release "${VERSION:-$BUMP}"
+          mise run release "${VERSION:-$BUMP}"

@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+#MISE description="What CI checks: format, lint with warnings as errors, tests"
+set -euo pipefail
+cargo fmt --all -- --check
+cargo clippy --all-targets --all-features --locked -- -D warnings
+cargo test --all-features --locked
+actionlint

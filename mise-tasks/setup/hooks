@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Install the git hooks"
+set -euo pipefail
+lefthook install
