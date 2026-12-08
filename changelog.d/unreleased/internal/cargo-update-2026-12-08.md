@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** `cargo update` moves 8 crate(s) to their newest releases: `getrandom`, `hyper`, `memchr`, `r-efi`, `serde_json`, `signal-hook-registry`, `simd_cesu8`, `sync_wrapper`.
