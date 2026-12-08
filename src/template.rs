@@ -1,5 +1,5 @@
 use anyhow::Result;
-use minijinja::{context, Environment};
+use minijinja::{Environment, context};
 use std::collections::HashMap;
 use std::env;
 

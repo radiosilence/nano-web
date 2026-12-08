@@ -2,7 +2,7 @@ use reqwest::StatusCode;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
-use tokio::time::{sleep, Duration};
+use tokio::time::{Duration, sleep};
 
 /// Bind to port 0 and let the OS assign a free port, avoiding collisions in parallel test runs.
 fn get_free_port() -> u16 {

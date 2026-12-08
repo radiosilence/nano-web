@@ -1,4 +1,4 @@
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 /// Maximum path length to prevent buffer overflows
 pub const MAX_PATH_LENGTH: usize = 1024;
