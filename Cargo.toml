@@ -1,7 +1,7 @@
 [package]
 name = "nano-web"
 version = "1.4.16"
-edition = "2021"
+edition = "2024"
 description = "Static file server built with Rust with pre-compressed in-memory caching"
 authors = ["James Cleveland <jc@blit.cc>"]
 license = "MIT"

@@ -195,15 +195,15 @@ fn handle_request(
 
     let resp = if let Some(ref b) = buf {
         // ETag conditional: return 304 if client already has this version
-        if let Some(etag) = if_none_match {
-            if etag == b.etag.as_ref() {
-                return Ok(Response::builder()
-                    .status(StatusCode::NOT_MODIFIED)
-                    .header("etag", b.etag.as_ref())
-                    .header("cache-control", b.cache_control.as_ref())
-                    .body(Full::new(Bytes::new()))
-                    .expect("304 response"));
-            }
+        if let Some(etag) = if_none_match
+            && etag == b.etag.as_ref()
+        {
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header("etag", b.etag.as_ref())
+                .header("cache-control", b.cache_control.as_ref())
+                .body(Full::new(Bytes::new()))
+                .expect("304 response"));
         }
         build_response(b.as_ref(), is_head)
     } else {
