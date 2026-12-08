@@ -33,6 +33,9 @@ on:
   workflow_dispatch:
 
 env:
+  # A task runs with the tools its job installed, never installing the rest
+  # of mise.toml on the way.
+  MISE_TASK_RUN_AUTO_INSTALL: "false"
   CARGO_TERM_COLOR: always
   IMAGE: ghcr.io/${{ github.repository }}
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
@@ -42,7 +45,7 @@ env:
 # group of its own and is never cancelled, and nor is a manual or scheduled
 # run, either of which can retry a release. The group is chosen before any
 # job runs, so it cannot ask `changes`. A push may release when its head
-# commit is titled `release: ` (as `just release` names its pull request) or
+# commit is titled `release: ` (as `mise run release` names its pull request) or
 # changes `Cargo.toml`: the second catches a version bump merged under any
 # other title, at the cost of also keeping a dependency change from being
 # cancelled.
@@ -93,7 +96,7 @@ jobs:
         # domain.
         #
         # One crate, so the lockfile reaches every domain and needs no finer
-        # question. The justfile and .mise.toml reach none: no job here runs
+        # question. The mise-tasks/ and .mise.toml reach none: no job here runs
         # a recipe or installs a tool through mise.
         #
         # Steps run under `bash -e`, where grep finding nothing is a failing
@@ -284,7 +287,7 @@ jobs:
       - if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: cargo test --all-features --locked
 
-  # CHANGELOG.md is generated from changelog.d/ (scripts/changelog.py). A pull
+  # CHANGELOG.md is generated from changelog.d/ (mise-tasks/changelog/_default). A pull
   # request adds fragments without regenerating it, so only its fragments and
   # the released versions are checked; one that writes CHANGELOG.md, as a
   # release does, must write exactly what the fragments make.
@@ -298,14 +301,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - run: python3 -m unittest scripts/test_changelog.py
+      - run: mise-tasks/changelog/test
       - env:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" = "pull_request" ] && git diff --name-only HEAD^1 HEAD | grep -qx CHANGELOG.md; then
-            python3 scripts/changelog.py --check
+            mise-tasks/changelog/_default --check
           else
-            python3 scripts/changelog.py --lint
+            mise-tasks/changelog/_default --lint
           fi
 
   # Clippy and the tests on macOS, in the profile pull requests build, so main
