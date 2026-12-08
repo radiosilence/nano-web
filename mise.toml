@@ -1,10 +1,10 @@
 
 
-# Shared with radiosilence's other repositories, from radiosilence/repo-tools at
-# a pinned commit.
-[tasks.changelog]
-file = "https://raw.githubusercontent.com/radiosilence/repo-tools/27fd27f74bee275ab43a87316dcc5c34855fe5c4/tasks/changelog"
-[tasks.unreleased]
-file = "https://raw.githubusercontent.com/radiosilence/repo-tools/27fd27f74bee275ab43a87316dcc5c34855fe5c4/tasks/unreleased"
-[tasks.release]
-file = "https://raw.githubusercontent.com/radiosilence/repo-tools/27fd27f74bee275ab43a87316dcc5c34855fe5c4/tasks/release"
+[settings]
+# Including tasks from a git source is experimental in mise.
+experimental = true
+
+# Tasks shared by radiosilence's repositories, from repo-tools' main; this
+# repository's own come after, so one of the same name wins.
+[task_config]
+includes = ["git::https://github.com/radiosilence/repo-tools.git//tasks?ref=main", "mise-tasks"]

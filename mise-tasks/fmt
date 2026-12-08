@@ -1,4 +1,0 @@
-#!/usr/bin/env bash
-#MISE description="Format"
-set -euo pipefail
-cargo fmt --all
