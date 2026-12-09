@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.5.0
+
+### Changed
+
+- **A thread per core, and bodies sent without a copy.** Each core runs a thread that accepts and serves its own connections, through its own `SO_REUSEPORT` socket on Linux; before, one socket fed tokio's work-stealing pool and `SO_REUSEPORT` did nothing. Bodies reach the socket without being copied into hyper's write buffer, and `TCP_NODELAY` is set. On two cores, keep-alive requests cost 12-20% less CPU and 1 MB files are served 10% faster. Pipelined requests, which browsers do not send, are no longer batched into one write and cost three times the CPU. Each request's headers must arrive within 30 seconds, so idle keep-alive connections are closed rather than kept for good. SIGTERM and Ctrl-C give responses in progress up to 10 seconds to finish, and a second server on a port in use fails with "address in use" instead of taking a share of its connections. A failed accept is logged and retried rather than stopping the server, and `--dev` reloads files off the threads serving requests.
+
+### Fixed
+
+- **A revalidation with several entity tags, or a weak one, gets a 304.** `serve` compared `If-None-Match` with the ETag as one string, so a cache sending `W/"…"` or a list of tags got the whole file again. Each tag in the list is now compared weakly (RFC 9110), and `*` matches every file.
+
+### Internal
+
+- **Shared release tasks.** `changelog`, `release` and a new `unreleased` (what is waiting to be released; exit 1 when nothing is) come from radiosilence/repo-tools at a pinned commit, in place of copies that had drifted.
+- **Shared tasks from repo-tools' main.** `changelog`, `unreleased`, `release`, `fmt`, `audit` and `setup:hooks` come from radiosilence/repo-tools as a whole directory, so new shared tasks arrive without a change here; a task of the same name here still wins.
+
 ## 1.4.16
 
 ### Internal
