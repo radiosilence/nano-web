@@ -8,11 +8,15 @@ Static file server. Pre-loads and pre-compresses all files at startup for near-z
 
 ## Performance
 
-- Raw hyper
-- SO_REUSEPORT for multi-core scaling
+- Raw hyper, on a thread per core that accepts and serves its own connections
+  (each with its own `SO_REUSEPORT` socket on Linux). A connection stays on the
+  thread that accepted it, so a few busy long-lived connections, such as a
+  reverse proxy's keep-alive pool, can load one core while the others idle
 - Files pre-compressed at startup (brotli/gzip/zstd)
-- Lock-free concurrent routing (DashMap + rustc-hash)
-- Zero-copy responses (Bytes), with the full header block precomputed per route
+- Sharded concurrent routing (DashMap + rustc-hash)
+- Bodies go to the socket uncopied (`writev`), behind a header block built once
+  per route
+- `TCP_NODELAY`, so no response waits on the client's delayed ACK
 
 Benchmark methodology and a reproducible harness live in [`bench/`](bench/).
 
@@ -79,6 +83,15 @@ nano-web serve --spa --dev              # SPA mode + hot reload
 | `--log-level`     | `info`    | debug/info/warn/error                 |
 | `--log-format`    | `console` | console/json                          |
 | `--log-requests`  | `false`   | Log each request                      |
+
+## Connections
+
+Each request's headers must arrive within 30 seconds of the connection opening
+or of its previous response, so idle keep-alive connections close after 30
+seconds. On SIGTERM or Ctrl-C the server stops accepting, closes idle
+connections and gives responses in progress up to 10 seconds to finish; a
+second signal exits at once. A second server started on a port that is in use
+fails with "address in use".
 
 ## Runtime Config Injection
 

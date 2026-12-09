@@ -1,0 +1,1 @@
+- **A revalidation with several entity tags, or a weak one, gets a 304.** `serve` compared `If-None-Match` with the ETag as one string, so a cache sending `W/"…"` or a list of tags got the whole file again. Each tag in the list is now compared weakly (RFC 9110), and `*` matches every file.
