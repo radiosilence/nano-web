@@ -395,14 +395,23 @@ async fn test_etag_304_not_modified() {
         .no_deflate()
         .build()
         .unwrap();
-    let response = client
-        .get(format!("http://localhost:{port}/test.html"))
-        .header("If-None-Match", &etag)
-        .send()
-        .await
-        .unwrap();
-
-    assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+    // Caches send weak tags and lists, and compare weakly (RFC 9110).
+    let cases = [
+        (etag.clone(), StatusCode::NOT_MODIFIED),
+        (format!("W/{etag}"), StatusCode::NOT_MODIFIED),
+        (format!("\"other\", {etag}"), StatusCode::NOT_MODIFIED),
+        ("*".to_string(), StatusCode::NOT_MODIFIED),
+        ("\"other\"".to_string(), StatusCode::OK),
+    ];
+    for (if_none_match, status) in cases {
+        let response = client
+            .get(format!("http://localhost:{port}/test.html"))
+            .header("If-None-Match", &if_none_match)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{if_none_match}");
+    }
 }
 
 #[tokio::test]

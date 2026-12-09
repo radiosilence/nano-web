@@ -434,10 +434,10 @@ jobs:
           # Read by `container-main` to tell which commit `main` points at.
           labels: org.opencontainers.image.revision=${{ github.sha }}
 
-  # Windows checks only that the code compiles there, which Linux cannot see,
-  # and the build is the binary a release attaches.
+  # Windows runs the tests, since the server binds and shares its listening
+  # socket differently there, and builds the binary a release attaches.
   windows:
-    name: Build (nano-web-windows-amd64.exe)
+    name: Windows (nano-web-windows-amd64.exe)
     runs-on: windows-2025
     needs: changes
     if: needs.changes.outputs.windows == 'true'
@@ -452,6 +452,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: windows
           cache-on-failure: true
+      - name: Test
+        run: cargo test --locked
       - shell: bash
         run: |
           cargo build --release --locked
