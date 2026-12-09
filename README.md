@@ -104,6 +104,14 @@ All responses include: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Po
 
 `/_health` returns `{"status":"ok","timestamp":"..."}`
 
+## Experimental: AF_XDP
+
+Built with `--features xdp`, `nano-web serve-xdp` answers one port of one
+interface with its own TCP, through an XDP program and an `AF_XDP` socket,
+past the kernel's TCP stack. It is Linux only, IPv4 and plain HTTP, and not for
+production. [docs/xdp.md](docs/xdp.md) covers how it works, how it measures
+against `serve`, and what it leaves out.
+
 ## License
 
 MIT

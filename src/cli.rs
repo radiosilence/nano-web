@@ -85,6 +85,35 @@ pub enum Commands {
         #[arg(help = "Log HTTP requests")]
         log_requests: bool,
     },
+    #[cfg(all(feature = "xdp", target_os = "linux"))]
+    #[command(
+        about = "Serve through AF_XDP with nano-web's own TCP (experimental)",
+        long_about = "Serve through AF_XDP with nano-web's own TCP (experimental)\n\nAn XDP program hands this port's IPv4 TCP to nano-web, past the kernel's TCP stack. Needs Linux 5.9, and root or CAP_BPF, CAP_NET_ADMIN, CAP_NET_RAW and CAP_IPC_LOCK; see docs/xdp.md."
+    )]
+    ServeXdp {
+        #[arg(help = "Directory to serve")]
+        directory: Option<PathBuf>,
+
+        #[arg(long = "iface")]
+        #[arg(help = "Interface to take the port's packets from")]
+        iface: String,
+
+        #[arg(short = 'p', long = "port", default_value_t = 80)]
+        #[arg(help = "Port to answer on")]
+        port: u16,
+
+        #[arg(long = "queue", default_value_t = 0)]
+        #[arg(help = "Receive queue of the interface to serve")]
+        queue: u32,
+
+        #[arg(long = "spa")]
+        #[arg(help = "Enable SPA mode (serve index.html for all routes)")]
+        spa: bool,
+
+        #[arg(long = "config-prefix")]
+        #[arg(help = "Environment variable prefix for config injection")]
+        config_prefix: Option<String>,
+    },
     #[command(about = "Show version information")]
     Version,
     #[command(about = "Generate completion script")]
@@ -132,6 +161,24 @@ impl Cli {
                 })
                 .await
             }
+            #[cfg(all(feature = "xdp", target_os = "linux"))]
+            Some(Commands::ServeXdp {
+                ref directory,
+                ref iface,
+                port,
+                queue,
+                spa,
+                ref config_prefix,
+            }) => crate::xdp::serve(&crate::xdp::XdpConfig {
+                public_dir: directory.clone().unwrap_or_else(|| self.dir.clone()),
+                iface: iface.clone(),
+                port,
+                queue,
+                spa_mode: spa || self.spa,
+                config_prefix: config_prefix
+                    .clone()
+                    .unwrap_or_else(|| self.config_prefix.clone()),
+            }),
             Some(Commands::Version) => {
                 println!("{}", full_version());
                 println!("Static file server built with Rust");
