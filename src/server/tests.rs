@@ -6,7 +6,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 /// Larger than the socket buffers at both ends, so a response this size is
-/// still being written while its client reads nothing.
+/// still being written while its client reads nothing. Not on Windows, where
+/// a send larger than the buffer is taken whole while the buffer has room.
 const LARGE: usize = 64 << 20;
 
 /// Serves `dir` on a loopback port from two threads until `stop` is sent or
@@ -135,6 +136,10 @@ async fn connections_that_send_nothing_close_after_the_header_timeout() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "Winsock takes a whole send while its buffer has room, so no response is still being written"
+)]
 async fn shutdown_finishes_the_responses_in_progress() {
     let dir = large_file();
     let (addr, stop, task) = start(dir.path(), Limits::DEFAULT);
@@ -173,6 +178,10 @@ async fn shutdown_finishes_the_responses_in_progress() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    windows,
+    ignore = "Winsock takes a whole send while its buffer has room, so no response is still being written"
+)]
 async fn shutdown_closes_responses_still_busy_after_the_drain_limit() {
     let dir = large_file();
     let limits = Limits {
