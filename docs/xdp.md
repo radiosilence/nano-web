@@ -37,13 +37,15 @@ still the server to deploy.
 - **No handshake state.** A SYN is answered with a SYN cookie, so a connection
   takes no memory until the client's ACK completes the handshake. The cookie
   covers the client's initial sequence number and carries the MSS. After the
-  handshake a connection takes about 300 bytes, where the kernel's sockets
-  take several kilobytes before their buffers.
+  handshake a connection is a record of about 300 bytes, and the kernel
+  holds nothing for it.
 - **The TCP.**
   - Slow start from ten segments, then congestion avoidance.
   - A lost segment is sent again after three duplicate ACKs, alone, with
-    NewReno's fast recovery (RFC 6582). After a timeout it goes back to the
-    first unacknowledged byte.
+    NewReno's fast recovery (RFC 6582). Each of the first two duplicates
+    lets a new segment out (limited transmit, RFC 3042), so a small window
+    can still bring the third. After a timeout it goes back to the first
+    unacknowledged byte.
   - RTT estimates per RFC 6298, with Karn's rule and a 200 ms floor.
   - A client's shut window is probed on a persist timer, backing off to once
     a minute, for as long as the client answers, so a player that stops
@@ -152,37 +154,55 @@ per request in µs, user + kernel.
 
 | Load | `serve` | `serve-xdp` | `serve` CPU | `serve-xdp` CPU |
 | --- | --: | --: | --: | --: |
-| 13 B file, keep-alive | 69,676/s | 220,938/s | 2.6 + 12.1 | 0.6 + 3.8 |
-| 576 B HTML, too small to compress, keep-alive | 67,726/s | 217,245/s | 2.4 + 12.4 | 0.6 + 3.9 |
-| 79 KB JS as 55 B of brotli, keep-alive | 70,184/s | 226,222/s | 2.6 + 11.8 | 0.6 + 3.7 |
-| 13 B file, 16 requests pipelined | 306,883/s | 611,323/s | 1.2 + 2.0 | 0.4 + 1.2 |
-| 13 B file, a connection per request | 20,333/s | 65,637/s | 3.7 + 45.7 | 1.6 + 13.6 |
-| 1 MB file, keep-alive | 974/s | 690/s | 226 + 802 | 216 + 1,220 |
+| 13 B file, keep-alive | 66,097/s | 258,613/s | 2.3 + 12.7 | 0.5 + 3.2 |
+| 576 B HTML, too small to compress, keep-alive | 68,580/s | 225,264/s | 2.1 + 12.4 | 0.6 + 3.8 |
+| 79 KB JS as 55 B of brotli, keep-alive | 70,468/s | 229,668/s | 2.5 + 11.6 | 0.7 + 3.6 |
+| 13 B file, 16 requests pipelined | 333,782/s | 665,246/s | 1.2 + 1.8 | 0.4 + 1.1 |
+| 13 B file, a connection per request | 21,183/s | 68,831/s | 3.9 + 43.0 | 1.3 + 13.0 |
+| 1 MB file, keep-alive | 960/s | 671/s | 217 + 821 | 213 + 1,263 |
 
-- **Small responses:** three times the requests, at under a third of the CPU.
-  Nearly all of the saving is kernel time, which falls from about 12 µs a
-  request to 4.
-- **A connection per request:** also three times. `serve`'s kernel spends
-  46 µs on each connection, accepting it and setting up and tearing down a
-  socket. `serve-xdp` answers the SYN with a cookie and has no socket.
+- **Small responses:** 3.3 to 3.9 times the requests, at a quarter to a
+  third of the CPU. Nearly all of the saving is kernel time, which falls
+  from about 12 µs a request to under 4.
+- **A connection per request:** 3.2 times. `serve`'s kernel spends 43 µs on
+  each connection, accepting it and setting up and tearing down a socket.
+  `serve-xdp` answers the SYN with a cookie and has no socket.
 - **Pipelining:** twice. `serve` already spreads each syscall over 16
   requests, which leaves less to save.
-- **The 1 MB file is slower:** 690 requests a second against 974, at 1.4 ms
-  of CPU each against 1.0 ms. Each of its 718 segments is a frame of its own,
+- **The 1 MB file is slower:** 671 requests a second against 960, at 1.5 ms
+  of CPU each against 1.0 ms. Each of its 719 segments is a frame of its own,
   copied and checksummed in software, then copied again by the kernel. `serve`'s
   kernel hands veth 64 KB at a time instead. With that turned off
   (`ethtool -K vsrv gso off`), `serve` spent about 10% more CPU on this file,
   so segmentation offload explains only part of the difference. The rest is
   not yet profiled.
+- **Memory:** with 18,000 idle keep-alive connections open, each after one
+  request, `serve` had grown by 11.7 KB per connection, and the kernel by
+  4.3 KB for each socket. `serve-xdp` had grown by 1.0 KB per connection,
+  its hash table's spare room included, and the kernel by nothing. The
+  sandbox capped open files at 20,000, which is what limited the count.
 
 Beyond the throughput runs:
 - No run had a socket error or a non-2xx response, and the client's kernel
   checked every checksum.
 - With 3% of packets dropped each way by nftables, 30 of 30 downloads of the
-  1 MB file came through intact, in 16 s in all.
+  1 MB file came through intact in each of three runs, taking 15, 18 and
+  21 s. The kernel's `serve` took 3 s with Linux's defaults, and 13 s with
+  SACK, RACK and tail loss probes turned off. Most of the difference is
+  retransmission timeouts: when a segment sent again during fast recovery is
+  lost, or its ACK is, with the whole 64 KB window already in flight, no
+  further ACK comes until a 200 ms timeout.
 - One connection pipelined a hundred requests for the 1 MB file and read
-  nothing for 3 s. The server stayed at 26 MB resident. All hundred responses
-  arrived intact within 0.4 s of the client starting to read.
+  nothing for 3 s. The server stayed at 25 MB resident, and all hundred
+  responses arrived intact within 0.3 s of the client starting to read.
+- A client with a 4 KB receive buffer read nothing for 130 s, then received
+  all of a 4 MB file intact. The server probed its window nine times
+  meanwhile.
+- On a veth pair with two queues each way, 16 clients at a time downloaded a
+  4 MB file 64 times, all intact. The two queues' threads served 37 and 27
+  of the connections.
+- With the MTU at 1450, the server offered an MSS of 1410, and a 4 MB
+  download came through intact.
 
 ## What it leaves out
 
@@ -192,7 +212,11 @@ Beyond the throughput runs:
 - **No TLS.** Plain HTTP only.
 - **No window scaling or SACK.** Neither side has more than 64 KB in flight,
   so one connection moves at most 64 KB per round trip: about 26 Mbit/s at
-  20 ms. Without SACK, fast recovery repairs one lost segment per round trip.
+  20 ms. Without SACK, fast recovery repairs one lost segment per round trip,
+  and a lost retransmission waits for the retransmission timeout.
+- **No tail loss probe** (RACK-TLP). Losing the last segments of a response,
+  or the last ACKs of a full window, also waits for the timeout, at least
+  200 ms.
 - **No segmentation offload.** Every segment is built and checksummed in
   software. Received checksums are checked in software too.
 - **No `TIME_WAIT`, timestamps, ECN or path MTU discovery.** ICMP goes to the

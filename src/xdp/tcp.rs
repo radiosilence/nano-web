@@ -8,8 +8,9 @@
 //!   cookie covers the client's initial sequence number, so a connection
 //!   starts where the client's data does.
 //! - **Little else.** No window scaling, SACK or timestamps, so neither side
-//!   has more than 64 KB in flight. Slow start from ten segments, the fast
-//!   retransmit and fast recovery of RFC 6582, go-back-N after a timeout,
+//!   has more than 64 KB in flight. Slow start from ten segments, limited
+//!   transmit (RFC 3042), the fast retransmit and fast recovery of
+//!   RFC 6582, go-back-N after a timeout,
 //!   and Karn's RTT estimate with a 200 ms floor. A client's shut window is
 //!   probed on a persist timer for as long as the client answers. Segments
 //!   that arrive out of order are dropped and asked for again, and there is
@@ -162,6 +163,9 @@ struct Conn {
     out_len: u32,
     fin_queued: bool,
     dupacks: u8,
+    /// Bytes limited transmit has sent past `cwnd` since the last ACK of
+    /// new data, which the flight that sets `ssthresh` leaves out.
+    limited: u32,
 
     rcv_nxt: u32,
     peer_fin: bool,
@@ -218,6 +222,7 @@ impl Conn {
             out_len: 0,
             fin_queued: false,
             dupacks: 0,
+            limited: 0,
             rcv_nxt: seg.seq,
             peer_fin: false,
             partial: Vec::new(),
@@ -394,6 +399,7 @@ impl Conn {
             .min(1 << 20);
         }
         self.dupacks = 0;
+        self.limited = 0;
         self.retries = 0;
         self.rto_at = (self.snd_una != self.snd_max).then_some(now + self.rto);
         true
@@ -424,7 +430,10 @@ impl Conn {
         } else if self.dupacks == 3 && diff(self.snd_una, self.recover) >= 0 {
             // A segment was lost. Send it again, halve the window, and keep
             // sending new data as further duplicates show segments leaving.
-            let flight = self.snd_max.wrapping_sub(self.snd_una);
+            let flight = self
+                .snd_max
+                .wrapping_sub(self.snd_una)
+                .saturating_sub(self.limited);
             self.ssthresh = (flight / 2).max(2 * self.mss);
             self.cwnd = self.ssthresh + 3 * self.mss;
             self.recover = self.snd_max;
@@ -509,6 +518,7 @@ impl Conn {
         self.recovering = false;
         self.rexmit = false;
         self.dupacks = 0;
+        self.limited = 0;
         // Duplicates of what is sent again must not start a fast retransmit.
         self.recover = self.snd_max;
         // Go back: everything unacknowledged is sent again.
@@ -565,7 +575,15 @@ impl Conn {
                 break;
             }
             let in_flight = self.snd_nxt.wrapping_sub(self.snd_una);
-            let room = self.snd_wnd.min(self.cwnd).saturating_sub(in_flight);
+            // Limited transmit: each of the first two duplicate ACKs lets a
+            // new segment out, so that a window too small to bring a third
+            // duplicate can still bring one.
+            let allowed = if self.recovering || self.snd_nxt != self.snd_max {
+                self.cwnd
+            } else {
+                self.cwnd + u32::from(self.dupacks.min(2)) * self.mss
+            };
+            let room = self.snd_wnd.min(allowed).saturating_sub(in_flight);
             let len = unsent.min(self.mss).min(room);
             if len == 0 && unsent > 0 {
                 if self.snd_wnd == 0 && in_flight == 0 {
@@ -595,6 +613,9 @@ impl Conn {
             if diff(self.snd_nxt, self.snd_max) > 0 {
                 self.snd_max = self.snd_nxt;
             }
+            self.limited = self
+                .limited
+                .max((in_flight + len).saturating_sub(self.cwnd));
             self.ack_due = false;
             if self.rto_at.is_none() {
                 self.rto_at = Some(now + self.rto);
@@ -1521,11 +1542,14 @@ mod tests {
         client.ack(&mut stack, &mut wire, una + mss);
         assert_eq!(wire.take().len(), 2);
 
-        // The second was lost: three duplicate ACKs send it again, and
-        // nothing after it.
-        for _ in 0..2 {
+        // The second was lost. The first two duplicate ACKs each let a new
+        // segment out, past the window (limited transmit), and the third
+        // sends the lost one again, alone.
+        for n in 12..14 {
             client.ack(&mut stack, &mut wire, una + mss);
-            assert_eq!(wire.frames.len(), 0);
+            let sent = wire.take();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].seq, una + n * mss);
         }
         client.ack(&mut stack, &mut wire, una + mss);
         let sent = wire.take();
@@ -1536,7 +1560,7 @@ mod tests {
         let conn = &stack.conns[&key(40_000)];
         assert!(conn.recovering);
         let recover = conn.recover;
-        assert_eq!(recover, una + 12 * mss);
+        assert_eq!(recover, una + 14 * mss);
         assert_eq!(conn.snd_nxt, recover, "no going back");
 
         // The third was lost too: the ACK that the resent one brings is
@@ -1547,7 +1571,8 @@ mod tests {
         assert!(sent.iter().skip(1).all(|seg| seg.seq >= recover));
         assert!(stack.conns[&key(40_000)].recovering);
 
-        // Everything before the loss has arrived.
+        // Everything before the loss has arrived. The window was halved from
+        // the eleven segments in flight before limited transmit sent two.
         client.ack(&mut stack, &mut wire, recover);
         let conn = &stack.conns[&key(40_000)];
         assert!(!conn.recovering);
