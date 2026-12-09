@@ -6,6 +6,8 @@ pub mod response_buffer;
 pub mod routes;
 pub mod server;
 pub mod template;
+#[cfg(all(feature = "xdp", target_os = "linux"))]
+pub mod xdp;
 
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 

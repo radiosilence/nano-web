@@ -94,6 +94,20 @@ impl NanoWeb {
         self.routes.len()
     }
 
+    /// Every response, with the path and encoding it is served under: for a
+    /// server that keeps its own copy of the table, as the `AF_XDP` one does.
+    pub fn responses(&self) -> Vec<(Arc<str>, Encoding, Arc<ResponseBuffer>)> {
+        Encoding::ALL
+            .into_iter()
+            .flat_map(|encoding| {
+                self.responses
+                    .get_map(encoding)
+                    .iter()
+                    .map(move |entry| (entry.key().clone(), encoding, entry.value().clone()))
+            })
+            .collect()
+    }
+
     pub fn get_response(&self, path: &str, accept_encoding: &str) -> Option<Arc<ResponseBuffer>> {
         let encoding = Encoding::from_accept_encoding(accept_encoding);
         self.responses.get(path, encoding)

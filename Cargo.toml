@@ -52,6 +52,15 @@ urlencoding = "2.1"
 walkdir = "2.5"
 zstd = "0.14"
 
+[features]
+# An experimental server that takes its port's packets from the NIC through
+# AF_XDP and answers them with its own TCP: `nano-web serve-xdp`. Linux only.
+xdp = ["dep:httparse", "dep:libc"]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+httparse = { version = "1.10", optional = true }
+libc = { version = "0.2.191", optional = true }
+
 [dev-dependencies]
 reqwest = { version = "0.13", features = ["json"] }
 tempfile = "3.27"

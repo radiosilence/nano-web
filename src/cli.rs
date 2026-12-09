@@ -2,6 +2,8 @@ use crate::init_logging;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(all(feature = "xdp", target_os = "linux"))]
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 const DEFAULT_PORT: u16 = 3000;
@@ -85,6 +87,43 @@ pub enum Commands {
         #[arg(help = "Log HTTP requests")]
         log_requests: bool,
     },
+    #[cfg(all(feature = "xdp", target_os = "linux"))]
+    #[command(
+        about = "Serve through AF_XDP with nano-web's own TCP (experimental)",
+        long_about = "Serve through AF_XDP with nano-web's own TCP (experimental)\n\nAn XDP program hands this port's IPv4 TCP to nano-web, past the kernel's TCP stack. Needs Linux 5.9, and root or CAP_BPF, CAP_NET_ADMIN, CAP_NET_RAW and CAP_IPC_LOCK; see docs/xdp.md."
+    )]
+    ServeXdp {
+        #[arg(help = "Directory to serve")]
+        directory: Option<PathBuf>,
+
+        #[arg(long = "iface")]
+        #[arg(help = "Interface to take the port's packets from")]
+        iface: String,
+
+        #[arg(short = 'p', long = "port")]
+        #[arg(help = "Port to answer on")]
+        port: Option<u16>,
+
+        #[arg(long = "addr")]
+        #[arg(help = "IPv4 address to answer on, repeated for more [default: the interface's]")]
+        addrs: Vec<Ipv4Addr>,
+
+        #[arg(long = "queue")]
+        #[arg(help = "Serve only this receive queue [default: every queue]")]
+        queue: Option<u32>,
+
+        #[arg(long = "max-connections", default_value_t = 10_000)]
+        #[arg(help = "Connections held at once; past this, new ones are refused")]
+        max_connections: usize,
+
+        #[arg(long = "spa")]
+        #[arg(help = "Enable SPA mode (serve index.html for all routes)")]
+        spa: bool,
+
+        #[arg(long = "config-prefix")]
+        #[arg(help = "Environment variable prefix for config injection")]
+        config_prefix: Option<String>,
+    },
     #[command(about = "Show version information")]
     Version,
     #[command(about = "Generate completion script")]
@@ -131,6 +170,36 @@ impl Cli {
                     log_requests: log_requests || self.log_requests,
                 })
                 .await
+            }
+            #[cfg(all(feature = "xdp", target_os = "linux"))]
+            Some(Commands::ServeXdp {
+                ref directory,
+                ref iface,
+                port,
+                ref addrs,
+                queue,
+                max_connections,
+                spa,
+                ref config_prefix,
+            }) => {
+                if self.dev || self.log_requests {
+                    tracing::warn!(
+                        "serve-xdp neither reloads files nor logs requests: --dev and \
+                         --log-requests do nothing here"
+                    );
+                }
+                crate::xdp::serve(&crate::xdp::XdpConfig {
+                    public_dir: directory.clone().unwrap_or_else(|| self.dir.clone()),
+                    iface: iface.clone(),
+                    port: port.unwrap_or(self.port),
+                    addrs: addrs.clone(),
+                    queue,
+                    max_connections,
+                    spa_mode: spa || self.spa,
+                    config_prefix: config_prefix
+                        .clone()
+                        .unwrap_or_else(|| self.config_prefix.clone()),
+                })
             }
             Some(Commands::Version) => {
                 println!("{}", full_version());
