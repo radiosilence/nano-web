@@ -24,8 +24,9 @@ case "${1:-}" in
     ip -n nwsrv link set vsrv up
     ip -n nwcli link set vcli up
     # The client verifies the server's checksums and computes its own in
-    # full. With offload on, veth would mark every packet as already checked,
-    # and a wrong checksum from the AF_XDP server would go unnoticed.
+    # full, as a client on another host would. With offload on, veth would
+    # mark every packet as already checked, and a wrong checksum from the
+    # AF_XDP server would go unnoticed.
     ip netns exec nwcli ethtool -K vcli rx off tx off >/dev/null
     # wrk connects from one address, so with a connection per request its
     # ports run out: each waits a minute in TIME_WAIT, and connect() then

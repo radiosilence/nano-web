@@ -2,6 +2,8 @@ use crate::init_logging;
 
 use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
+#[cfg(all(feature = "xdp", target_os = "linux"))]
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 const DEFAULT_PORT: u16 = 3000;
@@ -98,13 +100,21 @@ pub enum Commands {
         #[arg(help = "Interface to take the port's packets from")]
         iface: String,
 
-        #[arg(short = 'p', long = "port", default_value_t = 80)]
+        #[arg(short = 'p', long = "port")]
         #[arg(help = "Port to answer on")]
-        port: u16,
+        port: Option<u16>,
 
-        #[arg(long = "queue", default_value_t = 0)]
-        #[arg(help = "Receive queue of the interface to serve")]
-        queue: u32,
+        #[arg(long = "addr")]
+        #[arg(help = "IPv4 address to answer on, repeated for more [default: the interface's]")]
+        addrs: Vec<Ipv4Addr>,
+
+        #[arg(long = "queue")]
+        #[arg(help = "Serve only this receive queue [default: every queue]")]
+        queue: Option<u32>,
+
+        #[arg(long = "max-connections", default_value_t = 10_000)]
+        #[arg(help = "Connections held at once; past this, new ones are refused")]
+        max_connections: usize,
 
         #[arg(long = "spa")]
         #[arg(help = "Enable SPA mode (serve index.html for all routes)")]
@@ -166,19 +176,31 @@ impl Cli {
                 ref directory,
                 ref iface,
                 port,
+                ref addrs,
                 queue,
+                max_connections,
                 spa,
                 ref config_prefix,
-            }) => crate::xdp::serve(&crate::xdp::XdpConfig {
-                public_dir: directory.clone().unwrap_or_else(|| self.dir.clone()),
-                iface: iface.clone(),
-                port,
-                queue,
-                spa_mode: spa || self.spa,
-                config_prefix: config_prefix
-                    .clone()
-                    .unwrap_or_else(|| self.config_prefix.clone()),
-            }),
+            }) => {
+                if self.dev || self.log_requests {
+                    tracing::warn!(
+                        "serve-xdp neither reloads files nor logs requests: --dev and \
+                         --log-requests do nothing here"
+                    );
+                }
+                crate::xdp::serve(&crate::xdp::XdpConfig {
+                    public_dir: directory.clone().unwrap_or_else(|| self.dir.clone()),
+                    iface: iface.clone(),
+                    port: port.unwrap_or(self.port),
+                    addrs: addrs.clone(),
+                    queue,
+                    max_connections,
+                    spa_mode: spa || self.spa,
+                    config_prefix: config_prefix
+                        .clone()
+                        .unwrap_or_else(|| self.config_prefix.clone()),
+                })
+            }
             Some(Commands::Version) => {
                 println!("{}", full_version());
                 println!("Static file server built with Rust");

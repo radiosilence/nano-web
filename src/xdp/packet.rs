@@ -1,6 +1,11 @@
 //! Ethernet, IPv4 and TCP headers: reading a received frame, writing a sent
 //! one, and the Internet checksum both need. Only what the stack uses: IPv4
 //! without options or fragments, and the MSS option.
+//!
+//! A sender on the same host, through veth or a tap device, leaves its TCP
+//! checksum for offload to finish: the field holds the pseudo-header's sum
+//! alone, and nothing ever completes it. Such a segment never crossed a
+//! wire, so it is taken as it is and marked `partial`.
 
 /// TCP flags.
 pub const FIN: u8 = 0x01;
@@ -28,11 +33,15 @@ pub struct Segment<'a> {
     pub window: u16,
     /// The MSS option, which only a SYN carries.
     pub mss: Option<u16>,
+    /// The TCP checksum was left for offload to finish, by a sender on this
+    /// host, so the payload is unchecked.
+    pub partial: bool,
     pub payload: &'a [u8],
 }
 
 /// Reads a frame. `None` for anything but an unfragmented IPv4 TCP segment
-/// without IP options whose checksums are right.
+/// without IP options whose checksums are right, or whose TCP checksum is a
+/// partial one.
 pub fn parse(frame: &[u8]) -> Option<Segment<'_>> {
     if frame.len() < TCP + 20 || frame[12..14] != [0x08, 0x00] || frame[14] != 0x45 {
         return None;
@@ -52,10 +61,17 @@ pub fn parse(frame: &[u8]) -> Option<Segment<'_>> {
     }
     let src_ip = word(&frame[26..30]);
     let dst_ip = word(&frame[30..34]);
-    if fold(sum(&frame[ETH..TCP], 0)) != 0 || fold(sum(tcp, pseudo(src_ip, dst_ip, tcp.len()))) != 0
-    {
+    if fold(sum(&frame[ETH..TCP], 0)) != 0 {
         return None;
     }
+    let pseudo = pseudo(src_ip, dst_ip, tcp.len());
+    let partial = if fold(sum(tcp, pseudo)) == 0 {
+        false
+    } else if u16::from_be_bytes([tcp[16], tcp[17]]) == !fold(pseudo) {
+        true
+    } else {
+        return None;
+    };
     Some(Segment {
         dst_mac: frame[0..6].try_into().ok()?,
         src_mac: frame[6..12].try_into().ok()?,
@@ -68,6 +84,7 @@ pub fn parse(frame: &[u8]) -> Option<Segment<'_>> {
         flags: tcp[13],
         window: u16::from_be_bytes([tcp[14], tcp[15]]),
         mss: mss_option(&tcp[20..header]),
+        partial,
         payload: &tcp[header..],
     })
 }
@@ -241,6 +258,27 @@ mod tests {
             4
         });
         frame[len - 1] ^= 1;
+        assert!(parse(&frame[..len]).is_none());
+    }
+
+    #[test]
+    fn a_partial_checksum_is_taken_and_marked() {
+        let mut frame = [0; 128];
+        let fields = fields(ACK, None);
+        let len = write(&mut frame, &fields, |out| {
+            out[..4].copy_from_slice(b"GET ");
+            4
+        });
+        assert!(!parse(&frame[..len]).expect("checksums hold").partial);
+        // What Linux leaves in the field for offload: the pseudo-header's
+        // sum, folded and not complemented.
+        let partial = !fold(pseudo(fields.src_ip, fields.dst_ip, len - TCP));
+        frame[TCP + 16..TCP + 18].copy_from_slice(&partial.to_be_bytes());
+        let segment = parse(&frame[..len]).expect("a partial checksum");
+        assert!(segment.partial);
+        assert_eq!(segment.payload, b"GET ");
+        // Anything else in the field is a wrong checksum.
+        frame[TCP + 17] ^= 1;
         assert!(parse(&frame[..len]).is_none());
     }
 

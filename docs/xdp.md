@@ -6,44 +6,71 @@ with a TCP of its own: nano-web as a driver, after
 [The Secret To 10 Million Concurrent Connections](https://highscalability.com/the-secret-to-10-million-concurrent-connections-the-kernel-i/).
 
 It is an experiment. It is built only with the `xdp` feature and runs only on
-Linux, and it speaks plain HTTP/1.1 over IPv4 on one queue of one interface,
-with a TCP that does what a server of unchanging files needs and little more.
-`serve` is still the server to deploy.
+Linux, and it speaks plain HTTP/1.1 over IPv4 on one interface, with a TCP
+that does what a server of unchanging files needs and little more. `serve` is
+still the server to deploy.
 
 ## How it works
 
 - **Steering.** An XDP program runs on every packet the interface receives.
-  IPv4 TCP to the server's port, on the queue it serves, goes to the `AF_XDP`
-  socket. Everything else passes to the kernel as before, so SSH, ARP, IPv6 and other ports are
-  untouched. The program is 21 instructions, assembled in `src/xdp/bpf.rs` and
-  loaded with the `bpf` syscall. It is attached through a BPF link, so the
-  kernel detaches it when the process exits, however it exits.
-- **The socket.** The process and the kernel share 16 MB: 8,192 frames of
-  2 KB, half for receiving and half for sending. Frames are copied in and out
-  (`XDP_COPY`), which works with every driver, veth included.
-- **One thread.** It takes a batch of frames, answers them, and sends. After
-  256 passes that find nothing it sleeps in `poll` until a frame arrives, or
-  for 10 ms, which is how often the timers are checked.
-- **No send buffer.** Every response, head and body, is built once at
-  startup, from the route table `serve` uses. A connection queues references
-  to those bytes. Sending is copying a slice into a frame, and a
-  retransmission is copying it again.
+  IPv4 TCP to the server's port on one of its addresses goes to the `AF_XDP`
+  socket of the queue it arrived on. Everything else passes to the kernel as
+  before, so SSH, ARP, IPv6, other ports, and the same port on the host's
+  other addresses are untouched. The program is two dozen instructions,
+  assembled in `src/xdp/bpf.rs` and loaded with the `bpf` syscall. It is
+  attached through a BPF link, so the kernel detaches it when the process
+  exits, however it exits.
+- **A socket and a thread per queue.** A NIC sends all of a connection's
+  packets to one receive queue, so each queue's thread keeps its own
+  connections and shares nothing with the others but the responses. Each
+  socket shares 16 MB with the kernel: 8,192 frames of 2 KB, half for
+  receiving and half for sending. Frames are copied in and out (`XDP_COPY`),
+  which works with every driver, veth included.
+- **Polling.** A thread takes a batch of frames, answers them, and sends.
+  After 256 passes that find nothing it sleeps in `poll` until a frame
+  arrives, or for 10 ms, which is how often the timers are checked.
+- **No send buffer.** Every response head is built once at startup, from the
+  route table `serve` uses, and the bodies are that table's file contents, so
+  each file is held once. A connection queues references to those bytes.
+  Sending is copying a slice into a frame, and a retransmission is copying it
+  again.
 - **No handshake state.** A SYN is answered with a SYN cookie, so a connection
-  takes no memory until the client's ACK completes the handshake. After that
-  it takes about 300 bytes, where the kernel's sockets take several
-  kilobytes before their buffers.
-- **The TCP.** Slow start from ten segments, then congestion avoidance.
-  Go-back-N on a timeout or three duplicate ACKs. RTT estimates per RFC 6298
-  with Karn's rule and a 200 ms floor. A 64 KB receive window, and challenge
-  ACKs (RFC 5961) for a SYN on a live connection.
-- **Backpressure.** Once a megabyte of responses is queued, a connection stops
-  answering until the client acknowledges some of them. The requests it sends
-  meanwhile wait in the receive window, which closes as they fill it. A client
-  that pipelines faster than it reads is made to wait, rather than growing the
-  queue.
+  takes no memory until the client's ACK completes the handshake. The cookie
+  covers the client's initial sequence number and carries the MSS. After the
+  handshake a connection takes about 300 bytes, where the kernel's sockets
+  take several kilobytes before their buffers.
+- **The TCP.**
+  - Slow start from ten segments, then congestion avoidance.
+  - A lost segment is sent again after three duplicate ACKs, alone, with
+    NewReno's fast recovery (RFC 6582). After a timeout it goes back to the
+    first unacknowledged byte.
+  - RTT estimates per RFC 6298, with Karn's rule and a 200 ms floor.
+  - A client's shut window is probed on a persist timer, backing off to once
+    a minute, for as long as the client answers, so a player that stops
+    reading while it buffers keeps its connection.
+  - The send window is taken only from segments newer than the one that last
+    set it (SND.WL1 and SND.WL2).
+  - The MSS is the smaller of the client's and the interface's MTU less 40.
+  - A reset ends a connection only at the next sequence number, and a reset
+    or SYN elsewhere in the window is answered with a challenge ACK
+    (RFC 5961).
+- **Limits.**
+  - Once a megabyte of responses, or 1,024 slices of them, is queued, a
+    connection stops answering until the client acknowledges some of them.
+    The requests it sends meanwhile wait in its 16 KB receive window, which
+    closes as they fill it. A client that pipelines faster than it reads is
+    made to wait, rather than growing the queue.
+  - Past `--max-connections` (10,000 by default, shared between the queues),
+    SYNs go unanswered and handshakes that complete are reset.
+  - A connection that hears nothing for two minutes is closed, with a FIN if
+    its responses have all arrived and a reset if not. One that takes more
+    than 30 seconds over a request is closed with a FIN after the responses
+    it has.
 - **HTTP/1.1**, parsed with httparse:
   - GET and HEAD, keep-alive and pipelining;
-  - encodings and ETags negotiated as `serve` negotiates them;
+  - encodings and ETags negotiated as `serve` negotiates them, with lists,
+    weak tags and `*` in `If-None-Match`;
+  - targets in absolute form (`GET http://host/path`), and up to 100 headers;
   - `connection: close` for HTTP/1.0 and when the client asks;
   - 405 for other methods and 400 for a request with a body, both closing the
     connection.
@@ -57,19 +84,35 @@ sudo target/release/nano-web serve-xdp ./public --iface eth0 --port 80
 
 It needs Linux 5.9 or later. Without root, it needs these capabilities:
 - `CAP_BPF` and `CAP_NET_ADMIN` for the program and its map;
-- `CAP_NET_RAW` for the socket;
-- `CAP_IPC_LOCK` for the 16 MB of frames, unless the locked-memory limit
-  allows that much.
+- `CAP_NET_RAW` for the sockets;
+- `CAP_IPC_LOCK` for 16 MB of frames per queue, unless the locked-memory
+  limit allows that much.
 
-It serves one receive queue, set with `--queue` (0 by default). On a NIC with
-several queues, RSS spreads connections across all of them, and the ones that
-arrive on other queues reach the kernel, which has nothing on the port and
-resets them. Steer the port to one queue first, for example with
-`ethtool -L eth0 combined 1`, or with an n-tuple rule:
-`ethtool -N eth0 flow-type tcp4 dst-port 80 action 0`.
+What it serves:
+- **Addresses:** every IPv4 address of the interface, or those given with
+  `--addr`, repeated for more. It binds the port on each of them in the kernel
+  without listening, so nothing else on the host can take the port there, and
+  a second server fails to start rather than taking the interface from the
+  first.
+- **Queues:** every receive queue the interface has, with a thread each.
+  `--queue` serves one alone. On a NIC with several queues, the connections
+  that arrive on the others then reach the kernel, which resets them, so
+  steer the port to that queue first, for example with
+  `ethtool -N eth0 flow-type tcp4 dst-port 80 action 0`.
+- **The MSS** follows the interface's MTU: a 1450-byte MTU, as on a VXLAN
+  overlay or a Hetzner private network, gives segments of 1410 bytes.
 
-Packets between processes on one host never pass an XDP hook. The server
-can't be reached over loopback, or from a proxy on the same machine.
+Packets that the host routes to itself never pass an XDP hook, so the server
+can't be reached over loopback, or from a proxy or container on the same
+machine through the host's addresses. A sender on the same host whose packets
+do arrive on the interface, as one end of a veth pair does, leaves its TCP
+checksum for offload to finish. The server takes such a segment without
+checking its payload, since it never crossed a wire.
+
+`--dev` and `--log-requests` do nothing here. Once every 10 seconds in which
+something happened, each queue's thread logs its counters: connections open,
+opened, closed and reset, refusals, timeouts, retransmissions, window probes,
+and frames dropped for a bad checksum or cookie.
 
 ## Measuring it
 
@@ -93,7 +136,8 @@ time divided by the requests served.
 
 Two settings on the client side keep wrk from being what is measured:
 - The client's checksum offload is off, so it checks every checksum the
-  `AF_XDP` server computes.
+  `AF_XDP` server computes, and computes its own in full, as a client on
+  another host would.
 - With a connection per request, wrk runs out of ports: each one spends a
   minute in TIME_WAIT, and `connect()` then costs more than the server spends
   on the request. `veth.sh` lets the client reuse a port after a second, from
@@ -142,25 +186,28 @@ Beyond the throughput runs:
 
 ## What it leaves out
 
-- **IPv4 only, one queue, one core.** One socket and one thread per queue
-  would scale it out. The map is already keyed by queue.
+- **IPv4 only.**
 - **Copy mode only.** Zero-copy (`XDP_ZEROCOPY`) needs driver support, and
   removes most of what this server spends in the kernel.
 - **No TLS.** Plain HTTP only.
 - **No window scaling or SACK.** Neither side has more than 64 KB in flight,
   so one connection moves at most 64 KB per round trip: about 26 Mbit/s at
-  20 ms. A lost segment is recovered by sending everything after it again.
-- **No segmentation offload.** Every 1460-byte segment is built and
-  checksummed in software. Received checksums are checked in software too.
+  20 ms. Without SACK, fast recovery repairs one lost segment per round trip.
+- **No segmentation offload.** Every segment is built and checksummed in
+  software. Received checksums are checked in software too.
 - **No `TIME_WAIT`, timestamps, ECN or path MTU discovery.** ICMP goes to the
-  kernel, which knows nothing of these connections. The MSS is the client's,
-  rounded down to 536, 1220, 1440 or 1460 to fit in the SYN cookie.
+  kernel, which knows nothing of these connections. The MSS is rounded down
+  to one of 16 sizes, from 88 to 1460 bytes, to fit in the SYN cookie.
+- **Every handshake uses a SYN cookie.** If both the handshake's last ACK and
+  the request's first segment are lost, the next segment fails the cookie and
+  the client is reset. Linux does the same, but only under a SYN flood.
 - **No `Date` header, and `/_health` has no timestamp.** A response is fixed
   bytes, so anything that changes over time would change it while in flight.
   TechEmpower's plaintext test requires `Date`, so this server would fail it.
-- **A reset is accepted anywhere in the window**, rather than only at the
-  next sequence number as RFC 5961 asks.
-- **Timers are a scan** of every connection every 10 ms. That suits thousands
-  of connections, not millions, which would need a timer wheel.
+- **No graceful shutdown.** The process stops at once, and the kernel resets
+  the connections it had.
+- **Timers** are checked every 10 ms on the connections that have one running,
+  and every connection is looked at once a second for being idle. That suits
+  tens of thousands of connections; millions would need a timer wheel.
 - **No request log, `--dev` reloading or runtime config changes.** Files over
   2 GB are not served.

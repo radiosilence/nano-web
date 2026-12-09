@@ -68,7 +68,7 @@ for _ in $(seq 20); do $C curl -fsS "$B/" >/dev/null; done
 
 # cpu0's user, kernel and total jiffies, then cpu1-3's busy and total.
 cpu() {
-  awk '/^cpu[0-9]/ { u = $2 + $3; k = $4 + $7 + $8 + $9; t = u + k + $5 + $6;
+  awk '/^cpu[0-9]/ { u = $2 + $3; k = $4 + $7 + $8; t = u + k + $5 + $6 + $9;
     if ($1 == "cpu0") { su += u; sk += k; st += t } else { cb += u + k; ct += t } }
     END { print su, sk, st, cb, ct }' /proc/stat
 }

@@ -365,6 +365,12 @@ impl Rx {
     }
 }
 
+impl super::tcp::Wire for Tx {
+    fn send(&mut self, write: impl FnOnce(&mut [u8]) -> usize) -> bool {
+        Tx::send(self, write)
+    }
+}
+
 impl Tx {
     pub fn fd(&self) -> RawFd {
         self.shared.fd.as_raw_fd()

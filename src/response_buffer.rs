@@ -144,9 +144,74 @@ fn build_headers(
     h
 }
 
+/// Whether an `If-None-Match` value names `etag`, so a 304 answers it:
+/// `*`, or a list of entity tags compared weakly, where `W/"x"` matches
+/// `"x"` (RFC 9110, 13.1.2). A malformed value matches nothing.
+pub fn etag_matches(if_none_match: &[u8], etag: &str) -> bool {
+    let etag = etag.as_bytes();
+    let etag = etag.strip_prefix(b"W/").unwrap_or(etag);
+    let mut rest = if_none_match.trim_ascii();
+    if rest == b"*" {
+        return true;
+    }
+    loop {
+        rest = rest.trim_ascii_start();
+        if let Some(next) = rest.strip_prefix(b",") {
+            rest = next;
+            continue;
+        }
+        if rest.is_empty() {
+            return false;
+        }
+        let tag = rest.strip_prefix(b"W/").unwrap_or(rest);
+        // An entity tag is a quoted string with no quote inside it.
+        let Some(end) = tag
+            .strip_prefix(b"\"")
+            .and_then(|inner| inner.iter().position(|&b| b == b'"'))
+        else {
+            return false;
+        };
+        if tag[..end + 2] == *etag {
+            return true;
+        }
+        rest = tag[end + 2..].trim_ascii_start();
+        if !rest.is_empty() && !rest.starts_with(b",") {
+            return false;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn if_none_match_lists_and_weak_tags() {
+        let etag = "\"abc123\"";
+        for matching in [
+            "\"abc123\"",
+            "W/\"abc123\"",
+            "*",
+            " \"x\", W/\"abc123\" ",
+            "\"x\",\"abc123\"",
+            ", \"abc123\"",
+        ] {
+            assert!(etag_matches(matching.as_bytes(), etag), "{matching}");
+        }
+        for other in [
+            "",
+            "\"abc12\"",
+            "\"abc1234\"",
+            "abc123",
+            "\"abc123",
+            "\"x\" \"abc123\"",
+            "\"a,\"abc123\"",
+            "**",
+        ] {
+            assert!(!etag_matches(other.as_bytes(), etag), "{other}");
+        }
+        assert!(etag_matches(b"\"abc123\"", "W/\"abc123\""));
+    }
 
     #[test]
     fn test_encoding_priority() {
