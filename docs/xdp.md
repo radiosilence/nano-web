@@ -99,7 +99,46 @@ Two settings on the client side keep wrk from being what is measured:
   on the request. `veth.sh` lets the client reuse a port after a second, from
   a wider range.
 
-RESULTS
+### Results
+
+These are medians of three 10-second runs, alternating between servers, on
+a 4-vCPU VM (Xeon at 2.3 GHz, Linux 6.18), with `serve` built from main. wrk
+keeps 100 connections open, or 20 for the 1 MB file. CPU is the server's time
+per request in µs, user + kernel.
+
+| Load | `serve` | `serve-xdp` | `serve` CPU | `serve-xdp` CPU |
+| --- | --: | --: | --: | --: |
+| 13 B file, keep-alive | 69,676/s | 220,938/s | 2.6 + 12.1 | 0.6 + 3.8 |
+| 576 B HTML, too small to compress, keep-alive | 67,726/s | 217,245/s | 2.4 + 12.4 | 0.6 + 3.9 |
+| 79 KB JS as 55 B of brotli, keep-alive | 70,184/s | 226,222/s | 2.6 + 11.8 | 0.6 + 3.7 |
+| 13 B file, 16 requests pipelined | 306,883/s | 611,323/s | 1.2 + 2.0 | 0.4 + 1.2 |
+| 13 B file, a connection per request | 20,333/s | 65,637/s | 3.7 + 45.7 | 1.6 + 13.6 |
+| 1 MB file, keep-alive | 974/s | 690/s | 226 + 802 | 216 + 1,220 |
+
+- **Small responses:** three times the requests, at under a third of the CPU.
+  Nearly all of the saving is kernel time, which falls from about 12 µs a
+  request to 4.
+- **A connection per request:** also three times. `serve`'s kernel spends
+  46 µs on each connection, accepting it and setting up and tearing down a
+  socket. `serve-xdp` answers the SYN with a cookie and has no socket.
+- **Pipelining:** twice. `serve` already spreads each syscall over 16
+  requests, which leaves less to save.
+- **The 1 MB file is slower:** 690 requests a second against 974, at 1.4 ms
+  of CPU each against 1.0 ms. Each of its 718 segments is a frame of its own,
+  copied and checksummed in software, then copied again by the kernel. `serve`'s
+  kernel hands veth 64 KB at a time instead. With that turned off
+  (`ethtool -K vsrv gso off`), `serve` spent about 10% more CPU on this file,
+  so segmentation offload explains only part of the difference. The rest is
+  not yet profiled.
+
+Beyond the throughput runs:
+- No run had a socket error or a non-2xx response, and the client's kernel
+  checked every checksum.
+- With 3% of packets dropped each way by nftables, 30 of 30 downloads of the
+  1 MB file came through intact, in 16 s in all.
+- One connection pipelined a hundred requests for the 1 MB file and read
+  nothing for 3 s. The server stayed at 26 MB resident. All hundred responses
+  arrived intact within 0.4 s of the client starting to read.
 
 ## What it leaves out
 
