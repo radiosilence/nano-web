@@ -6,10 +6,14 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use socket2::{Domain, Protocol, Socket, Type};
+use std::future;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::net::TcpListener;
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::routes::NanoWeb;
@@ -29,18 +33,12 @@ struct AppState {
     config: ServeConfig,
 }
 
-/// Create a TCP listener with `SO_REUSEPORT` for better multi-core scaling
-fn create_reuse_port_listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
-    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
-    #[cfg(unix)]
-    socket.set_reuse_port(true)?;
-    socket.set_nonblocking(true)?;
-    socket.bind(&addr.into())?;
-    socket.listen(8192)?; // Large backlog for high concurrency
-    Ok(socket.into())
-}
-
+/// Serves `config.public_dir` until SIGINT or SIGTERM, or until this future is
+/// dropped.
+///
+/// Each core gets a thread that accepts and serves its own connections on a
+/// runtime of its own, so a request never moves between threads, and no
+/// thread wakes another to hand it work.
 pub async fn start_server(config: ServeConfig) -> Result<()> {
     let server = Arc::new(NanoWeb::new());
     server.populate_routes(&config.public_dir, &config.config_prefix)?;
@@ -53,46 +51,99 @@ pub async fn start_server(config: ServeConfig) -> Result<()> {
     info!("Routes loaded: {}", state.server.route_count());
 
     let addr: SocketAddr = ([0, 0, 0, 0], config.port).into();
-    let std_listener = create_reuse_port_listener(addr)?;
-    let listener = TcpListener::from_std(std_listener)?;
-
-    info!("Starting server on http://{}", addr);
-    info!("Serving directory: {:?}", config.public_dir);
-
-    let shutdown = shutdown_signal();
-    tokio::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            result = listener.accept() => {
-                let (stream, _) = result?;
-                let io = TokioIo::new(stream);
-                let state = state.clone();
-
-                tokio::spawn(async move {
-                    let service = service_fn(move |req| {
-                        let state = state.clone();
-                        async move { handle_request(req, state) }
-                    });
-
-                    if let Err(e) = http1::Builder::new()
-                        .keep_alive(true)
-                        .pipeline_flush(true)
-                        .serve_connection(io, service)
-                        .await
-                    {
-                        debug!("Connection error: {}", e);
-                    }
-                });
-            }
-            () = &mut shutdown => {
-                info!("Shutdown signal received, stopping server");
-                break;
-            }
-        }
+    let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    // Every thread stops once `stop` is dropped: when this returns, or when
+    // the future is dropped first.
+    let (stop, stopped) = watch::channel(());
+    for (i, listener) in bind(addr, threads)?.into_iter().enumerate() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let listener = {
+            let _context = runtime.enter();
+            TcpListener::from_std(listener)?
+        };
+        let state = state.clone();
+        let stopped = stopped.clone();
+        std::thread::Builder::new()
+            .name(format!("nano-web-{i}"))
+            .spawn(move || runtime.block_on(accept(listener, state, stopped)))?;
     }
 
+    info!("Starting server on http://{addr} with {threads} threads");
+    info!("Serving directory: {:?}", config.public_dir);
+
+    shutdown_signal().await;
+    info!("Shutdown signal received, stopping server");
+    drop(stop);
     Ok(())
+}
+
+/// A listener per thread. On Linux each is its own socket bound with
+/// `SO_REUSEPORT`, and the kernel spreads connections across them. Elsewhere
+/// `SO_REUSEPORT` does not balance connections, so the threads share one
+/// socket.
+fn bind(addr: SocketAddr, count: usize) -> Result<Vec<std::net::TcpListener>> {
+    if cfg!(target_os = "linux") {
+        return (0..count).map(|_| listen(addr)).collect();
+    }
+    let listener = listen(addr)?;
+    (0..count).map(|_| Ok(listener.try_clone()?)).collect()
+}
+
+fn listen(addr: SocketAddr) -> Result<std::net::TcpListener> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    socket.set_reuse_port(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&addr.into())?;
+    socket.listen(8192)?; // Large backlog for high concurrency
+    Ok(socket.into())
+}
+
+/// Accepts on one listener and serves its connections on this thread until
+/// the sender of `stop` is dropped.
+async fn accept(listener: TcpListener, state: Arc<AppState>, mut stop: watch::Receiver<()>) {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => {
+                    tokio::spawn(serve(stream, state.clone()));
+                }
+                // Usually the process is out of file descriptors, which passes
+                // as connections close.
+                Err(e) => {
+                    warn!("Accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            },
+            _ = stop.changed() => return,
+        }
+    }
+}
+
+async fn serve(stream: TcpStream, state: Arc<AppState>) {
+    // Send each response as soon as it is written. Under Nagle's algorithm a
+    // short segment waits while an earlier one is unacknowledged, and clients
+    // delay that ACK by tens of milliseconds, so every pipelined response
+    // after the first would wait that long.
+    if let Err(e) = stream.set_nodelay(true) {
+        debug!("Failed to set TCP_NODELAY: {e}");
+    }
+
+    let service = service_fn(move |req| future::ready(handle_request(req, &state)));
+
+    // No `pipeline_flush`: to batch pipelined responses into one write, which
+    // browsers never ask for, it makes hyper copy every body into its write
+    // buffer. Without it the body goes to the socket as it is, with `writev`.
+    if let Err(e) = http1::Builder::new()
+        .keep_alive(true)
+        .serve_connection(TokioIo::new(stream), service)
+        .await
+    {
+        debug!("Connection error: {e}");
+    }
 }
 
 async fn shutdown_signal() {
@@ -124,7 +175,7 @@ type HyperResponse = Response<Full<Bytes>>;
 #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
 fn handle_request(
     req: Request<hyper::body::Incoming>,
-    state: Arc<AppState>,
+    state: &AppState,
 ) -> Result<HyperResponse, std::convert::Infallible> {
     let is_head = req.method() == Method::HEAD;
 

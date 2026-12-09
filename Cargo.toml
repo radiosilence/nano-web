@@ -41,8 +41,9 @@ tokio = { version = "1.53", features = [
   "io-util",
   "macros",
   "net",
-  "rt-multi-thread",
+  "rt",
   "signal",
+  "sync",
   "time",
 ] }
 tracing = "0.1"

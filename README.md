@@ -8,11 +8,13 @@ Static file server. Pre-loads and pre-compresses all files at startup for near-z
 
 ## Performance
 
-- Raw hyper
-- SO_REUSEPORT for multi-core scaling
+- Raw hyper, on a thread per core that accepts and serves its own connections
+  (each with its own `SO_REUSEPORT` socket on Linux)
 - Files pre-compressed at startup (brotli/gzip/zstd)
-- Lock-free concurrent routing (DashMap + rustc-hash)
-- Zero-copy responses (Bytes), with the full header block precomputed per route
+- Sharded concurrent routing (DashMap + rustc-hash)
+- Bodies go to the socket uncopied (`writev`), behind a header block built once
+  per route
+- `TCP_NODELAY`, so no response waits on the client's delayed ACK
 
 Benchmark methodology and a reproducible harness live in [`bench/`](bench/).
 
