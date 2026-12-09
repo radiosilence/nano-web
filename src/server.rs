@@ -397,8 +397,8 @@ fn handle_request(
 
     let resp = if let Some(ref b) = buf {
         // ETag conditional: return 304 if client already has this version
-        if let Some(etag) = if_none_match
-            && etag == b.etag.as_ref()
+        if if_none_match
+            .is_some_and(|value| crate::response_buffer::etag_matches(value.as_bytes(), &b.etag))
         {
             return Ok(Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
