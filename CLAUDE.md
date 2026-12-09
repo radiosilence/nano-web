@@ -35,7 +35,7 @@ The `changes` job reads the diff (a pull request's against its base, a push's ag
 | `rust`    | `src/`, `tests/`, `benches/`, `build.rs`, `Cargo.*`, `.cargo/`, toolchain | `Check`                 |
 | `docker`  | `Dockerfile`; on main, also any `rust` change                             | musl builds, image      |
 | `apple`   | manifests, lockfile, `.cargo/`, toolchain, code near an Apple cfg; on main, any `rust` change | `Apple`  |
-| `windows` | the same, with code near a `unix`/`windows` cfg                           | Windows build           |
+| `windows` | the same, with code near a `unix`/`windows` cfg                           | Windows tests and build |
 
 `.github/` counts for every domain and Markdown for none; `Changelog` runs on every change. `changes` also decides, once, whether the run releases (`release`) and at which `version`; every release job reads that answer, and the glibc and signed macOS builds run only then. Paths are allowlists, so a new top-level directory of code reaches no job until it is added. To add a domain: add its output and its paths in `changes`, gate its jobs on it with a job-level `if:`, and add the jobs to `Checks`' `needs`.
 
