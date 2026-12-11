@@ -189,11 +189,12 @@ pub(super) async fn serve(
             return;
         }
         if close {
-            return if request.body {
-                linger(stream).await
+            if request.body {
+                linger(stream).await;
             } else {
                 let _ = stream.shutdown().await;
-            };
+            }
+            return;
         }
         buf.advance(request.len);
     }
