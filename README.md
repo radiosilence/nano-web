@@ -16,7 +16,7 @@ Static file server. Pre-loads and pre-compresses all files at startup for near-z
 - Sharded concurrent routing (DashMap + rustc-hash)
 - Every response is written out when its file loads, so a request is a parse,
   a lookup and one `writev` of the prebuilt head, the `Date` line and the body,
-  with nothing copied or allocated
+  neither of which is copied
 - `TCP_NODELAY`, so no response waits on the client's delayed ACK
 
 Benchmark methodology and a reproducible harness live in [`bench/`](bench/).

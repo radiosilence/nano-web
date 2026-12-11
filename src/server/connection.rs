@@ -130,6 +130,11 @@ pub(super) async fn serve(
         let request = loop {
             if !buf.is_empty() {
                 match parse(&buf) {
+                    // A read can complete a head that has grown past the limit.
+                    Parsed::Complete(request) if request.len > MAX_HEAD => {
+                        let _ = send(&mut stream, HEAD_TOO_LARGE, Connection::Close, false).await;
+                        return linger(stream).await;
+                    }
                     Parsed::Complete(request) => break request,
                     Parsed::Invalid(response) => {
                         let _ = send(&mut stream, response, Connection::Close, false).await;
@@ -196,19 +201,19 @@ pub(super) async fn serve(
             return;
         }
         if close {
-            if request.body {
-                linger(stream).await;
-            } else {
-                let _ = stream.shutdown().await;
-            }
-            return;
+            // Pipelined requests or a body may still be unread.
+            return linger(stream).await;
         }
         buf.advance(request.len);
     }
 }
 
+/// The request's path; `/` for an absolute-form target with none.
 fn path<'a>(buf: &'a [u8], request: &Request) -> &'a str {
-    std::str::from_utf8(&buf[request.path.clone()]).unwrap_or_default()
+    match std::str::from_utf8(&buf[request.path.clone()]).unwrap_or_default() {
+        "" => "/",
+        path => path,
+    }
 }
 
 fn header<'a>(buf: &'a [u8], range: Option<&Range<usize>>) -> Option<&'a [u8]> {
@@ -238,9 +243,9 @@ fn parse(buf: &[u8]) -> Parsed {
     for field in req.headers.iter() {
         let name = field.name;
         if name.eq_ignore_ascii_case("accept-encoding") {
-            accept_encoding = Some(range(field.value));
+            accept_encoding = accept_encoding.or_else(|| Some(range(field.value)));
         } else if name.eq_ignore_ascii_case("if-none-match") {
-            if_none_match = Some(range(field.value));
+            if_none_match = if_none_match.or_else(|| Some(range(field.value)));
         } else if name.eq_ignore_ascii_case("connection") {
             for option in field.value.split(|&b| b == b',') {
                 let option = option.trim_ascii();
@@ -278,13 +283,21 @@ fn parse(buf: &[u8]) -> Parsed {
 }
 
 /// The path of a request target, in origin form (`/a?b`) or absolute form
-/// (`http://host/a?b`).
+/// (`http://host/a?b`), as a slice of `target`: empty for an absolute form
+/// with no path.
 fn path_of(target: &str) -> &str {
-    let target = match target
-        .strip_prefix("http://")
-        .or_else(|| target.strip_prefix("https://"))
-    {
-        Some(rest) => rest.find('/').map_or("/", |i| &rest[i..]),
+    let scheme = |prefix: &str| {
+        target
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
+            .then(|| &target[prefix.len()..])
+    };
+    let target = match scheme("http://").or_else(|| scheme("https://")) {
+        Some(rest) => {
+            let end = rest.find('?').unwrap_or(rest.len());
+            rest[..end].find('/').map_or(&rest[..0], |i| &rest[i..])
+        }
         None => target,
     };
     target.split_once('?').map_or(target, |(path, _)| path)
@@ -478,8 +491,29 @@ mod tests {
     fn targets_lose_their_query_and_scheme() {
         assert_eq!(path_of("/a/b?c=d"), "/a/b");
         assert_eq!(path_of("http://example.com/a?b"), "/a");
-        assert_eq!(path_of("https://example.com"), "/");
+        assert_eq!(path_of("HTTPS://example.com/a"), "/a");
+        assert_eq!(path_of("https://example.com"), "");
+        assert_eq!(path_of("http://example.com?a=/b"), "");
         assert_eq!(path_of("/"), "/");
+    }
+
+    #[test]
+    fn an_absolute_target_without_a_path_is_the_root() {
+        for target in ["http://a", "http://a?x=/y", "HTTP://a"] {
+            let head = format!("GET {target} HTTP/1.1\r\n\r\n");
+            let request = parsed(&head);
+            assert_eq!(path(head.as_bytes(), &request), "/", "{target}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_repeated_fields_counts() {
+        let head = "GET / HTTP/1.1\r\naccept-encoding: br\r\naccept-encoding: identity\r\n\r\n";
+        let request = parsed(head);
+        assert_eq!(
+            header(head.as_bytes(), request.accept_encoding.as_ref()),
+            Some(&b"br"[..])
+        );
     }
 
     #[test]

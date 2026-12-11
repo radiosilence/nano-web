@@ -99,10 +99,12 @@ impl ResponseBuffer {
         }
         fields.extend(SECURITY_HEADERS);
         let ok = head("200 OK", &fields);
-        let not_modified = head(
-            "304 Not Modified",
-            &[("etag", &etag), ("cache-control", cache_control)],
-        );
+        // A 304 carries the Vary its 200 would (RFC 9110, 15.4.5).
+        let mut revalidated = vec![("etag", &*etag), ("cache-control", cache_control)];
+        if vary_encoding {
+            revalidated.push(("vary", "Accept-Encoding"));
+        }
+        let not_modified = head("304 Not Modified", &revalidated);
         Self {
             head: ok,
             not_modified,
@@ -170,6 +172,34 @@ pub fn etag_matches(if_none_match: &[u8], etag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_304_varies_as_its_200_does() {
+        let buffer = |vary| {
+            ResponseBuffer::new(
+                Bytes::from_static(b"x"),
+                "text/plain",
+                None,
+                Arc::from("\"1\""),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "no-cache",
+                vary,
+            )
+        };
+        let varied = buffer(true);
+        assert!(varied.head.ends_with(b"\r\n"));
+        for head in [&varied.head, &varied.not_modified] {
+            let text = std::str::from_utf8(head).unwrap();
+            assert!(text.contains("\r\nvary: Accept-Encoding\r\n"), "{text}");
+        }
+        let plain = std::str::from_utf8(&buffer(false).not_modified)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            plain,
+            "HTTP/1.1 304 Not Modified\r\netag: \"1\"\r\ncache-control: no-cache\r\n"
+        );
+    }
 
     #[test]
     fn if_none_match_lists_and_weak_tags() {
