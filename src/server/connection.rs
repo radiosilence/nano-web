@@ -4,9 +4,10 @@
 
 use bytes::{Buf, Bytes, BytesMut};
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -113,6 +114,10 @@ pub(super) async fn serve(
     limits: Limits,
     mut stop: watch::Receiver<()>,
 ) {
+    let probe = stop.clone();
+    // Waits for the stop signal across every read rather than registering
+    // anew for each.
+    let mut stopping = std::pin::pin!(stop.changed());
     // Send each response as soon as it is written. Under Nagle's algorithm a
     // short segment waits while an earlier one is unacknowledged, and clients
     // delay that ACK by tens of milliseconds.
@@ -123,17 +128,19 @@ pub(super) async fn serve(
     loop {
         let deadline = Instant::now() + limits.header_read;
         let request = loop {
-            match parse(&buf) {
-                Parsed::Complete(request) => break request,
-                Parsed::Invalid(response) => {
-                    let _ = send(&mut stream, response, Connection::Close, false).await;
-                    return linger(stream).await;
+            if !buf.is_empty() {
+                match parse(&buf) {
+                    Parsed::Complete(request) => break request,
+                    Parsed::Invalid(response) => {
+                        let _ = send(&mut stream, response, Connection::Close, false).await;
+                        return linger(stream).await;
+                    }
+                    Parsed::Partial if buf.len() >= MAX_HEAD => {
+                        let _ = send(&mut stream, HEAD_TOO_LARGE, Connection::Close, false).await;
+                        return linger(stream).await;
+                    }
+                    Parsed::Partial => {}
                 }
-                Parsed::Partial if buf.len() >= MAX_HEAD => {
-                    let _ = send(&mut stream, HEAD_TOO_LARGE, Connection::Close, false).await;
-                    return linger(stream).await;
-                }
-                Parsed::Partial => {}
             }
             if buf.capacity() - buf.len() < 1024 {
                 buf.reserve(4096);
@@ -141,7 +148,7 @@ pub(super) async fn serve(
             let read = if buf.is_empty() {
                 tokio::select! {
                     read = timeout_at(deadline, stream.read_buf(&mut buf)) => read,
-                    _ = stop.changed() => return,
+                    _ = &mut stopping => return,
                 }
             } else {
                 timeout_at(deadline, stream.read_buf(&mut buf)).await
@@ -169,7 +176,7 @@ pub(super) async fn serve(
             );
         }
 
-        let close = !request.keep_alive || request.body || stopped(&stop);
+        let close = !request.keep_alive || request.body || probe.has_changed().is_err();
         let connection = if close {
             Connection::Close
         } else if request.http_10 {
@@ -200,10 +207,6 @@ pub(super) async fn serve(
     }
 }
 
-fn stopped(stop: &watch::Receiver<()>) -> bool {
-    stop.has_changed().is_err()
-}
-
 fn path<'a>(buf: &'a [u8], request: &Request) -> &'a str {
     std::str::from_utf8(&buf[request.path.clone()]).unwrap_or_default()
 }
@@ -213,9 +216,9 @@ fn header<'a>(buf: &'a [u8], range: Option<&Range<usize>>) -> Option<&'a [u8]> {
 }
 
 fn parse(buf: &[u8]) -> Parsed {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut req = httparse::Request::new(&mut headers);
-    let len = match req.parse(buf) {
+    let mut headers = [const { MaybeUninit::<httparse::Header>::uninit() }; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut []);
+    let len = match req.parse_with_uninit_headers(buf, &mut headers) {
         Ok(httparse::Status::Complete(len)) => len,
         Ok(httparse::Status::Partial) => return Parsed::Partial,
         Err(httparse::Error::TooManyHeaders) => return Parsed::Invalid(HEAD_TOO_LARGE),
@@ -408,21 +411,37 @@ async fn send(
     stream.write_all_buf(&mut out).await
 }
 
-/// The `Date` field and the blank line ending a head, rebuilt once a second
-/// on each thread.
+thread_local! {
+    static DATE: RefCell<Bytes> = const { RefCell::new(Bytes::new()) };
+}
+
+/// The `Date` field and the blank line ending a head, as `keep_date` last
+/// set it on this thread.
 fn date() -> Bytes {
-    thread_local! {
-        static DATE: RefCell<(u64, Bytes)> = const { RefCell::new((u64::MAX, Bytes::new())) };
-    }
-    let now = SystemTime::now();
-    let second = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    DATE.with_borrow_mut(|(at, line)| {
-        if *at != second {
-            *at = second;
-            *line = Bytes::from(format!("date: {}\r\n\r\n", httpdate::fmt_http_date(now)));
+    DATE.with_borrow_mut(|date| {
+        if date.is_empty() {
+            *date = render_date();
         }
-        line.clone()
+        date.clone()
     })
+}
+
+fn render_date() -> Bytes {
+    Bytes::from(format!(
+        "date: {}\r\n\r\n",
+        httpdate::fmt_http_date(SystemTime::now())
+    ))
+}
+
+/// Keeps this thread's `Date` line current, once a second, so no request
+/// reads the clock for it.
+pub(super) async fn keep_date() {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        DATE.set(render_date());
+    }
 }
 
 /// Closes a connection that may still hold request data, after reading and

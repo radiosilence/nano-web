@@ -196,6 +196,7 @@ async fn accept(
     limits: Limits,
     mut stop: watch::Receiver<()>,
 ) {
+    let date = tokio::spawn(connection::keep_date());
     let mut connections = JoinSet::new();
     let mut warned: Option<Instant> = None;
     loop {
@@ -226,6 +227,7 @@ async fn accept(
     if tokio::time::timeout(limits.drain, drained).await.is_err() {
         warn!("Closing connections still busy after {:?}", limits.drain);
     }
+    date.abort();
 }
 
 /// Whether an accept failed because of the connection it was accepting, which
