@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.6.0
+
+### Changed
+
+- **Responses are written out when their files load.** nano-web no longer uses hyper: each route's headers are built once, and a request is answered with one write of that head, the `Date` line and the body, neither copied. A request carrying a body is answered and its connection closed, and 405 responses now list the allowed methods.
+
 ## 1.5.0
 
 ### Changed
