@@ -226,11 +226,11 @@ impl NanoWeb {
             Encoding::Identity,
             Arc::new(ResponseBuffer::new(
                 compressed.plain.clone(),
-                ct.clone(),
+                &ct,
                 None,
                 etag.clone(),
-                lm.clone(),
-                cc.clone(),
+                &lm,
+                &cc,
                 vary,
             )),
         );
@@ -241,11 +241,11 @@ impl NanoWeb {
                 Encoding::Gzip,
                 Arc::new(ResponseBuffer::new(
                     data.clone(),
-                    ct.clone(),
+                    &ct,
                     Some("gzip"),
                     etag.clone(),
-                    lm.clone(),
-                    cc.clone(),
+                    &lm,
+                    &cc,
                     vary,
                 )),
             );
@@ -257,11 +257,11 @@ impl NanoWeb {
                 Encoding::Brotli,
                 Arc::new(ResponseBuffer::new(
                     data.clone(),
-                    ct.clone(),
+                    &ct,
                     Some("br"),
                     etag.clone(),
-                    lm.clone(),
-                    cc.clone(),
+                    &lm,
+                    &cc,
                     vary,
                 )),
             );
@@ -273,11 +273,11 @@ impl NanoWeb {
                 Encoding::Zstd,
                 Arc::new(ResponseBuffer::new(
                     data.clone(),
-                    ct.clone(),
+                    &ct,
                     Some("zstd"),
                     etag.clone(),
-                    lm.clone(),
-                    cc.clone(),
+                    &lm,
+                    &cc,
                     vary,
                 )),
             );

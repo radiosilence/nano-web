@@ -8,14 +8,15 @@ Static file server. Pre-loads and pre-compresses all files at startup for near-z
 
 ## Performance
 
-- Raw hyper, on a thread per core that accepts and serves its own connections
+- A thread per core that accepts and serves its own connections
   (each with its own `SO_REUSEPORT` socket on Linux). A connection stays on the
   thread that accepted it, so a few busy long-lived connections, such as a
   reverse proxy's keep-alive pool, can load one core while the others idle
 - Files pre-compressed at startup (brotli/gzip/zstd)
 - Sharded concurrent routing (DashMap + rustc-hash)
-- Bodies go to the socket uncopied (`writev`), behind a header block built once
-  per route
+- Every response is written out when its file loads, so a request is a parse,
+  a lookup and one `writev` of the prebuilt head, the `Date` line and the body,
+  with nothing copied or allocated
 - `TCP_NODELAY`, so no response waits on the client's delayed ACK
 
 Benchmark methodology and a reproducible harness live in [`bench/`](bench/).
@@ -92,6 +93,11 @@ seconds. On SIGTERM or Ctrl-C the server stops accepting, closes idle
 connections and gives responses in progress up to 10 seconds to finish; a
 second signal exits at once. A second server started on a port that is in use
 fails with "address in use".
+
+A request head may be up to 64 KiB with up to 100 header fields; a larger one
+is answered 431. Requests are answered in the order they arrive, including
+pipelined ones. Only `GET` and `HEAD` are served, and a request carrying a body
+is answered and its connection closed rather than its body read.
 
 ## Runtime Config Injection
 
