@@ -1,22 +1,20 @@
-use bytes::Bytes;
-use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use bytes::{BufMut, Bytes, BytesMut};
 use std::sync::Arc;
 
-/// Security headers identical on every 200 response. Stamped from `&'static str`
-/// so each insertion is a cheap shared `HeaderValue`, not a parse.
-const STATIC_SECURITY_HEADERS: [(HeaderName, &str); 6] = [
-    (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-    (header::X_FRAME_OPTIONS, "SAMEORIGIN"),
-    (header::REFERRER_POLICY, "strict-origin-when-cross-origin"),
+/// Headers identical on every 200 response.
+const SECURITY_HEADERS: [(&str, &str); 6] = [
+    ("x-content-type-options", "nosniff"),
+    ("x-frame-options", "SAMEORIGIN"),
+    ("referrer-policy", "strict-origin-when-cross-origin"),
     (
-        header::STRICT_TRANSPORT_SECURITY,
+        "strict-transport-security",
         "max-age=63072000; includeSubDomains",
     ),
     (
-        HeaderName::from_static("permissions-policy"),
+        "permissions-policy",
         "camera=(), microphone=(), geolocation=()",
     ),
-    (HeaderName::from_static("x-dns-prefetch-control"), "off"),
+    ("x-dns-prefetch-control", "off"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -61,87 +59,77 @@ impl Encoding {
     }
 }
 
+/// One file in one encoding, with its responses written out when it is loaded.
+/// A response is sent as `head`, the connection's `Date` line and the blank
+/// line ending the head, then `body`: only the date changes between requests.
 #[derive(Debug, Clone)]
 pub struct ResponseBuffer {
+    /// The 200 response's status line and headers, each ending in CRLF.
+    pub head: Bytes,
+    /// The 304 response's status line and headers, for a matching
+    /// `If-None-Match`.
+    pub not_modified: Bytes,
     pub body: Bytes,
-    pub content_type: Arc<str>,
-    pub content_encoding: Option<&'static str>,
     pub etag: Arc<str>,
-    pub last_modified: Arc<str>,
-    pub cache_control: Arc<str>,
-    pub content_length: Arc<str>,
-    /// Whether Vary: Accept-Encoding should be sent (true for all compressible types)
-    pub vary_encoding: bool,
-    /// Fully-built header block for the 200 response. Precomputed once at route
-    /// creation so the hot path clones it instead of re-inserting ~13 headers
-    /// per request. The body is appended by the server (or dropped for HEAD).
-    pub headers: HeaderMap,
 }
 
 impl ResponseBuffer {
     pub fn new(
         body: Bytes,
-        content_type: Arc<str>,
+        content_type: &str,
         content_encoding: Option<&'static str>,
         etag: Arc<str>,
-        last_modified: Arc<str>,
-        cache_control: Arc<str>,
+        last_modified: &str,
+        cache_control: &str,
         vary_encoding: bool,
     ) -> Self {
-        let content_length: Arc<str> = Arc::from(body.len().to_string().as_str());
-        let headers = build_headers(
-            &content_type,
-            content_encoding,
-            &etag,
-            &last_modified,
-            &cache_control,
-            &content_length,
-            vary_encoding,
-        );
+        let content_length = body.len().to_string();
+        let mut fields = vec![
+            ("content-type", content_type),
+            ("etag", &etag),
+            ("last-modified", last_modified),
+            ("cache-control", cache_control),
+            ("content-length", &content_length),
+        ];
+        if let Some(encoding) = content_encoding {
+            fields.push(("content-encoding", encoding));
+        }
+        if vary_encoding {
+            fields.push(("vary", "Accept-Encoding"));
+        }
+        fields.extend(SECURITY_HEADERS);
+        let ok = head("200 OK", &fields);
+        // A 304 carries the Vary its 200 would (RFC 9110, 15.4.5).
+        let mut revalidated = vec![("etag", &*etag), ("cache-control", cache_control)];
+        if vary_encoding {
+            revalidated.push(("vary", "Accept-Encoding"));
+        }
+        let not_modified = head("304 Not Modified", &revalidated);
         Self {
+            head: ok,
+            not_modified,
             body,
-            content_type,
-            content_encoding,
             etag,
-            last_modified,
-            cache_control,
-            content_length,
-            vary_encoding,
-            headers,
         }
     }
 }
 
-/// Build the complete 200-response header block. All values are server-controlled
-/// (mime types, hex etags, HTTP dates, digit content-lengths), so they are always
-/// valid header values — an invalid one is a bug, hence `expect`.
-fn build_headers(
-    content_type: &str,
-    content_encoding: Option<&'static str>,
-    etag: &str,
-    last_modified: &str,
-    cache_control: &str,
-    content_length: &str,
-    vary_encoding: bool,
-) -> HeaderMap {
-    let mut h = HeaderMap::with_capacity(13);
-    let val = |s: &str| HeaderValue::from_str(s).expect("server-controlled header value");
-
-    h.insert(header::CONTENT_TYPE, val(content_type));
-    h.insert(header::ETAG, val(etag));
-    h.insert(header::LAST_MODIFIED, val(last_modified));
-    h.insert(header::CACHE_CONTROL, val(cache_control));
-    h.insert(header::CONTENT_LENGTH, val(content_length));
-    if let Some(encoding) = content_encoding {
-        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+/// A response's status line and header fields, without the blank line that
+/// ends the head. Every value comes from the server (mime types, quoted hex
+/// etags, HTTP dates, lengths), never from a request.
+pub fn head(status: &str, fields: &[(&str, &str)]) -> Bytes {
+    let mut out = BytesMut::with_capacity(256);
+    out.put_slice(b"HTTP/1.1 ");
+    out.put_slice(status.as_bytes());
+    out.put_slice(b"\r\n");
+    for (name, value) in fields {
+        debug_assert!(!value.contains(['\r', '\n']), "{name}: {value:?}");
+        out.put_slice(name.as_bytes());
+        out.put_slice(b": ");
+        out.put_slice(value.as_bytes());
+        out.put_slice(b"\r\n");
     }
-    if vary_encoding {
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    }
-    for (name, value) in STATIC_SECURITY_HEADERS {
-        h.insert(name, HeaderValue::from_static(value));
-    }
-    h
+    out.freeze()
 }
 
 /// Whether an `If-None-Match` value names `etag`, so a 304 answers it:
@@ -184,6 +172,34 @@ pub fn etag_matches(if_none_match: &[u8], etag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_304_varies_as_its_200_does() {
+        let buffer = |vary| {
+            ResponseBuffer::new(
+                Bytes::from_static(b"x"),
+                "text/plain",
+                None,
+                Arc::from("\"1\""),
+                "Thu, 01 Jan 1970 00:00:00 GMT",
+                "no-cache",
+                vary,
+            )
+        };
+        let varied = buffer(true);
+        assert!(varied.head.ends_with(b"\r\n"));
+        for head in [&varied.head, &varied.not_modified] {
+            let text = std::str::from_utf8(head).unwrap();
+            assert!(text.contains("\r\nvary: Accept-Encoding\r\n"), "{text}");
+        }
+        let plain = std::str::from_utf8(&buffer(false).not_modified)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            plain,
+            "HTTP/1.1 304 Not Modified\r\netag: \"1\"\r\ncache-control: no-cache\r\n"
+        );
+    }
 
     #[test]
     fn if_none_match_lists_and_weak_tags() {

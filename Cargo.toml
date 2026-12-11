@@ -26,10 +26,8 @@ clap_complete = "4.6"
 dashmap = "6.2"
 flate2 = "1.1"
 rustc-hash = "2"
-http-body-util = "0.1"
+httparse = "1.10"
 httpdate = "1"
-hyper = { version = "1.12", features = ["http1", "server"] }
-hyper-util = { version = "0.1", features = ["http1", "server", "server-graceful", "tokio"] }
 mime_guess = "2.0"
 minijinja = "3.0"
 rayon = "1.10"

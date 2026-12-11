@@ -1,7 +1,9 @@
 use super::*;
+use std::future;
 use std::path::Path;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -44,23 +46,36 @@ fn large_file() -> TempDir {
 async fn get(stream: &mut TcpStream, path: &str) -> String {
     let request = format!("GET {path} HTTP/1.1\r\nhost: test\r\n\r\n");
     stream.write_all(request.as_bytes()).await.unwrap();
-    let mut bytes = Vec::new();
-    let length = loop {
+    response(stream, &mut Vec::new()).await.0
+}
+
+/// Reads one response, given whatever of it `bytes` already holds, and
+/// returns its head and body, leaving anything after it in `bytes`. A
+/// response with no `content-length` has no body here.
+async fn response(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> (String, Vec<u8>) {
+    let (head, length) = loop {
+        if let Some((head, _)) = split(bytes) {
+            break (head.to_string(), content_length(head).unwrap_or(0));
+        }
         let mut chunk = [0; 4096];
         let n = stream.read(&mut chunk).await.unwrap();
         assert_ne!(n, 0, "closed before the response's head");
         bytes.extend_from_slice(&chunk[..n]);
-        if let Some((head, _)) = split(&bytes) {
-            break content_length(head);
-        }
     };
-    while split(&bytes).unwrap().1.len() < length {
+    let length = if head.starts_with("HTTP/1.1 304") {
+        0
+    } else {
+        length
+    };
+    while bytes.len() < head.len() + length {
         let mut chunk = [0; 4096];
         let n = stream.read(&mut chunk).await.unwrap();
         assert_ne!(n, 0, "closed before the response's body");
         bytes.extend_from_slice(&chunk[..n]);
     }
-    split(&bytes).unwrap().0.to_string()
+    let body = bytes[head.len()..head.len() + length].to_vec();
+    bytes.drain(..head.len() + length);
+    (head, body)
 }
 
 /// A response's head and as much of its body as `bytes` holds.
@@ -69,14 +84,12 @@ fn split(bytes: &[u8]) -> Option<(&str, &[u8])> {
     Some((std::str::from_utf8(&bytes[..end]).unwrap(), &bytes[end..]))
 }
 
-fn content_length(head: &str) -> usize {
-    head.lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse().unwrap())
-        })
-        .expect("no content-length")
+fn content_length(head: &str) -> Option<usize> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse().unwrap())
+    })
 }
 
 /// Everything `stream` sends until it closes, which must be within five
@@ -165,7 +178,7 @@ async fn shutdown_finishes_the_responses_in_progress() {
     read.unwrap();
     let response = [&first[..], &rest].concat();
     let (head, body) = split(&response).unwrap();
-    assert_eq!(content_length(head), LARGE);
+    assert_eq!(content_length(head), Some(LARGE));
     assert_eq!(body.len(), LARGE);
     assert!(body.iter().all(|&b| b == 7));
 
@@ -205,4 +218,133 @@ async fn shutdown_closes_responses_still_busy_after_the_drain_limit() {
         .unwrap();
     let (rest, _) = until_closed(&mut busy).await;
     assert!(rest.len() < LARGE, "the whole response was sent");
+}
+
+fn site() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "first").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "second").unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn pipelined_requests_are_answered_in_order_on_one_connection() {
+    let dir = site();
+    let (addr, _stop, _task) = start(dir.path(), Limits::DEFAULT);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"GET /a.txt HTTP/1.1\r\n\r\nGET /b.txt?x=1 HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    let (head, body) = response(&mut stream, &mut bytes).await;
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(!head.contains("connection:"), "{head}");
+    assert!(head.contains("\r\ndate: "), "{head}");
+    assert_eq!(body, b"first");
+    let (_, body) = response(&mut stream, &mut bytes).await;
+    assert_eq!(body, b"second");
+
+    stream
+        .write_all(b"GET /a.txt HTTP/1.1\r\n\r\n")
+        .await
+        .unwrap();
+    let (_, body) = response(&mut stream, &mut bytes).await;
+    assert_eq!(body, b"first");
+}
+
+#[tokio::test]
+async fn http_1_0_connections_close_unless_kept_alive() {
+    let dir = site();
+    let (addr, _stop, _task) = start(dir.path(), Limits::DEFAULT);
+
+    let mut once = TcpStream::connect(addr).await.unwrap();
+    once.write_all(b"GET /a.txt HTTP/1.0\r\n\r\n")
+        .await
+        .unwrap();
+    let (bytes, read) = until_closed(&mut once).await;
+    read.unwrap();
+    let (head, body) = split(&bytes).unwrap();
+    assert!(head.contains("connection: close\r\n"), "{head}");
+    assert_eq!(body, b"first");
+
+    let mut kept = TcpStream::connect(addr).await.unwrap();
+    kept.write_all(b"GET /a.txt HTTP/1.0\r\nConnection: keep-alive\r\n\r\n")
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    let (head, _) = response(&mut kept, &mut bytes).await;
+    assert!(head.contains("connection: keep-alive\r\n"), "{head}");
+    kept.write_all(b"GET /b.txt HTTP/1.0\r\n\r\n")
+        .await
+        .unwrap();
+    let (rest, read) = until_closed(&mut kept).await;
+    read.unwrap();
+    assert!(rest.ends_with(b"second"));
+}
+
+#[tokio::test]
+async fn a_request_with_a_body_is_answered_then_closed() {
+    let dir = site();
+    let (addr, _stop, _task) = start(dir.path(), Limits::DEFAULT);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(b"POST /a.txt HTTP/1.1\r\ncontent-length: 11\r\n\r\nGET /b.txt ")
+        .await
+        .unwrap();
+    let (bytes, read) = until_closed(&mut stream).await;
+    read.unwrap();
+    let (head, body) = split(&bytes).unwrap();
+    assert!(
+        head.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("allow: GET, HEAD\r\n"), "{head}");
+    assert!(head.contains("connection: close\r\n"), "{head}");
+    assert_eq!(body, b"Method Not Allowed");
+}
+
+#[tokio::test]
+async fn malformed_and_oversized_heads_are_refused_then_closed() {
+    let dir = site();
+    let (addr, _stop, _task) = start(dir.path(), Limits::DEFAULT);
+
+    let mut garbage = TcpStream::connect(addr).await.unwrap();
+    garbage.write_all(b"GET / HTTP/9\r\n\r\n").await.unwrap();
+    let (bytes, read) = until_closed(&mut garbage).await;
+    read.unwrap();
+    assert!(bytes.starts_with(b"HTTP/1.1 400 Bad Request\r\n"));
+
+    let mut long = TcpStream::connect(addr).await.unwrap();
+    let field = format!("x-long: {}\r\n", "a".repeat(70 << 10));
+    long.write_all(format!("GET / HTTP/1.1\r\n{field}\r\n").as_bytes())
+        .await
+        .unwrap();
+    let (bytes, _) = until_closed(&mut long).await;
+    assert!(bytes.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"));
+}
+
+#[tokio::test]
+async fn head_requests_get_no_body_even_for_errors() {
+    let dir = site();
+    let (addr, _stop, _task) = start(dir.path(), Limits::DEFAULT);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            b"HEAD /missing HTTP/1.1\r\n\r\nHEAD /a.txt HTTP/1.1\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    let (bytes, read) = until_closed(&mut stream).await;
+    read.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    let (missing, found) = text.split_once("\r\n\r\n").unwrap();
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{missing}"
+    );
+    assert!(missing.contains("content-length: 9"), "{missing}");
+    assert!(found.starts_with("HTTP/1.1 200 OK\r\n"), "{found}");
+    assert!(found.contains("content-length: 5"), "{found}");
+    assert!(found.ends_with("\r\n\r\n"), "{found}");
 }

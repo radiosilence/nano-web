@@ -1,26 +1,20 @@
 use anyhow::{Context, Result};
-use bytes::Bytes;
-use http_body_util::Full;
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use socket2::{Domain, Protocol, Socket, Type};
-use std::convert::Infallible;
-use std::future::{self, Future};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::routes::NanoWeb;
+
+mod connection;
 
 #[derive(Clone)]
 pub struct ServeConfig {
@@ -202,17 +196,14 @@ async fn accept(
     limits: Limits,
     mut stop: watch::Receiver<()>,
 ) {
-    let mut http = http1::Builder::new();
-    http.timer(TokioTimer::new())
-        .header_read_timeout(limits.header_read)
-        .keep_alive(true);
-    let connections = GracefulShutdown::new();
+    let date = tokio::spawn(connection::keep_date());
+    let mut connections = JoinSet::new();
     let mut warned: Option<Instant> = None;
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
-                    tokio::spawn(serve(stream, state.clone(), http.clone(), connections.watcher()));
+                    connections.spawn(connection::serve(stream, state.clone(), limits, stop.clone()));
                 }
                 Err(e) if gone(&e) => debug!("Accept failed: {e}"),
                 // Usually the process is out of file descriptors, and every
@@ -226,17 +217,17 @@ async fn accept(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             },
+            Some(_) = connections.join_next() => {}
             _ = stop.changed() => break,
         }
     }
     // Refuse new connections rather than queue ones nobody will accept.
     drop(listener);
-    if tokio::time::timeout(limits.drain, connections.shutdown())
-        .await
-        .is_err()
-    {
+    let drained = async { while connections.join_next().await.is_some() {} };
+    if tokio::time::timeout(limits.drain, drained).await.is_err() {
         warn!("Closing connections still busy after {:?}", limits.drain);
     }
+    date.abort();
 }
 
 /// Whether an accept failed because of the connection it was accepting, which
@@ -253,31 +244,6 @@ fn gone(e: &io::Error) -> bool {
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::HostUnreachable
     )
-}
-
-async fn serve(stream: TcpStream, state: Arc<AppState>, http: http1::Builder, connection: Watcher) {
-    // Send each response as soon as it is written. Under Nagle's algorithm a
-    // short segment waits while an earlier one is unacknowledged, and clients
-    // delay that ACK by tens of milliseconds, so every pipelined response
-    // after the first would wait that long.
-    if let Err(e) = stream.set_nodelay(true) {
-        debug!("Failed to set TCP_NODELAY: {e}");
-    }
-    let io = TokioIo::new(stream);
-
-    // No `pipeline_flush`: to batch pipelined responses into one write, which
-    // browsers never ask for, it makes hyper copy every body into its write
-    // buffer. Without it the body goes to the socket as it is, with `writev`.
-    let served = if state.config.dev {
-        let service = service_fn(move |req| handle_dev_request(req, state.clone()));
-        connection.watch(http.serve_connection(io, service)).await
-    } else {
-        let service = service_fn(move |req| future::ready(handle_request(req, &state)));
-        connection.watch(http.serve_connection(io, service)).await
-    };
-    if let Err(e) = served {
-        debug!("Connection error: {e}");
-    }
 }
 
 async fn shutdown_signal() {
@@ -302,149 +268,6 @@ async fn shutdown_signal() {
         () = ctrl_c => {},
         () = terminate => {},
     }
-}
-
-/// Serves a request in `--dev` mode, first reloading the file behind its path
-/// if it changed on disk. That reads and compresses the file, so it runs on
-/// the blocking pool rather than holding up every other connection on this
-/// thread.
-async fn handle_dev_request(
-    req: Request<Incoming>,
-    state: Arc<AppState>,
-) -> Result<HyperResponse, Infallible> {
-    if matches!(*req.method(), Method::GET | Method::HEAD)
-        && let Ok(path) = crate::path::validate_request_path(req.uri().path())
-    {
-        let reload = state.clone();
-        let reloaded = tokio::task::spawn_blocking(move || {
-            let config = &reload.config;
-            reload
-                .server
-                .refresh_if_modified(&path, &config.public_dir, &config.config_prefix)
-        })
-        .await;
-        if let Ok(Err(e)) = reloaded {
-            debug!("Reloading {} failed: {e}", req.uri().path());
-        }
-    }
-    handle_request(req, &state)
-}
-
-type HyperResponse = Response<Full<Bytes>>;
-
-#[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
-fn handle_request(
-    req: Request<hyper::body::Incoming>,
-    state: &AppState,
-) -> Result<HyperResponse, std::convert::Infallible> {
-    let is_head = req.method() == Method::HEAD;
-
-    if req.method() != Method::GET && !is_head {
-        return Ok(response(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "Method Not Allowed",
-        ));
-    }
-
-    let raw_path = req.uri().path();
-
-    // Health check
-    if raw_path == "/_health" {
-        let body = format!(
-            r#"{{"status":"ok","timestamp":"{}"}}"#,
-            httpdate::fmt_http_date(std::time::SystemTime::now())
-        );
-        return Ok(Response::builder()
-            .status(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(body)))
-            .expect("health check response"));
-    }
-
-    // Path validation — use the sanitized path for all lookups
-    let path = match crate::path::validate_request_path(raw_path) {
-        Ok(sanitized) => sanitized,
-        Err(e) => {
-            warn!("Path validation failed for '{}': {}", raw_path, e);
-            return Ok(response(StatusCode::BAD_REQUEST, "Bad Request"));
-        }
-    };
-
-    let accept_encoding = req
-        .headers()
-        .get("accept-encoding")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-
-    let if_none_match = req
-        .headers()
-        .get("if-none-match")
-        .and_then(|h| h.to_str().ok());
-
-    let mut buf = state.server.get_response(&path, accept_encoding);
-
-    // Try with trailing slash
-    if buf.is_none() && !path.ends_with('/') {
-        let with_slash = format!("{path}/");
-        buf = state.server.get_response(&with_slash, accept_encoding);
-    }
-
-    // SPA fallback
-    if buf.is_none() && state.config.spa_mode {
-        debug!("SPA fallback for: {}", path);
-        buf = state.server.get_response("/", accept_encoding);
-    }
-
-    let resp = if let Some(ref b) = buf {
-        // ETag conditional: return 304 if client already has this version
-        if if_none_match
-            .is_some_and(|value| crate::response_buffer::etag_matches(value.as_bytes(), &b.etag))
-        {
-            return Ok(Response::builder()
-                .status(StatusCode::NOT_MODIFIED)
-                .header("etag", b.etag.as_ref())
-                .header("cache-control", b.cache_control.as_ref())
-                .body(Full::new(Bytes::new()))
-                .expect("304 response"));
-        }
-        build_response(b.as_ref(), is_head)
-    } else {
-        debug!("Route not found: {path}");
-        response(StatusCode::NOT_FOUND, "Not Found")
-    };
-
-    if state.config.log_requests {
-        info!(
-            method = %req.method(),
-            path = %path,
-            status = resp.status().as_u16(),
-            "request"
-        );
-    }
-
-    Ok(resp)
-}
-
-fn response(status: StatusCode, body: &'static str) -> HyperResponse {
-    Response::builder()
-        .status(status)
-        .body(Full::new(Bytes::from_static(body.as_bytes())))
-        .expect("error response")
-}
-
-fn build_response(buf: &crate::response_buffer::ResponseBuffer, head_only: bool) -> HyperResponse {
-    // Headers are precomputed once per route (response_buffer::build_headers); the
-    // hot path just clones the block and attaches the (cheaply ref-counted) body.
-    // HEAD keeps the full headers — including Content-Length — but drops the body.
-    let body = if head_only {
-        Bytes::new()
-    } else {
-        buf.body.clone()
-    };
-
-    let mut resp = Response::new(Full::new(body));
-    *resp.headers_mut() = buf.headers.clone();
-    resp
 }
 
 #[cfg(test)]
