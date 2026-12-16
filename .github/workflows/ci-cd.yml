@@ -171,9 +171,6 @@ jobs:
           # only for the workflow lint: a full run for every CI edit buys nothing
           # main's own run does not catch.
           github='|^\.github/'; [ "${{ github.event_name }}" != pull_request ] || github=
-          # Rust source or a manifest changed within twenty lines of a cfg
-          # matching $1, before or after.
-          near() { git diff -U20 "$base" HEAD -- '*.rs' '*.toml' | grep -E '^[ +-]' | grep -qE "$1"; }
           if [ "$state" != "OPEN" ]; then
             echo "pull request #$PR is no longer open -- skipping everything"
             rust=false apple=false windows=false docker=false release=false
@@ -183,35 +180,22 @@ jobs:
 
             # Anything cargo compiles or that decides how.
             touches '^src/|^tests/|^benches/|^examples/|^build\.rs$|^Cargo\.(toml|lock)$|^\.cargo/|^rust-toolchain'"$github" || rust=false
-            # The image is the musl binaries in a scratch layer. The Rust
-            # checks already cover the code, so a pull request builds them and
-            # the image only when the recipe changed; main whenever the binary
-            # did, since CD ships it.
-            if [ "$EVENT" = "pull_request" ] || [ "$rust" = false ]; then
+            # The image is the musl binaries in a scratch layer: built on main
+            # whenever the binary or the recipe changed, since CD ships it.
+            if [ "$rust" = false ]; then
               touches '^Dockerfile$'"$github" || docker=false
             fi
-
-            # macOS and Windows runners are slower to come by and slower to
-            # run than Linux, which already checks almost everything. A pull
-            # request takes one only for what Linux cannot see: dependencies,
-            # toolchain or build configuration, or code near a cfg for that
-            # platform. Main runs both for any Rust change, so whatever slips
-            # past a pull request is caught there.
-            native='^Cargo\.(toml|lock)$|^build\.rs$|^\.cargo/|^rust-toolchain|^\.github/'
-            apple=false
-            if touches "$native" || near 'target_os = "(macos|ios)"|target_vendor = "apple"'; then
-              apple=true
-            fi
-            windows=false
-            if touches "$native" || near 'cfg\((not\()?(unix|windows)|target_(os|family) = "(windows|unix)"|target_env = "msvc"'; then
-              windows=true
-            fi
-            if [ "$EVENT" != "pull_request" ] && [ "$rust" = true ]; then
-              apple=true windows=true
-            fi
+            # macOS and Windows compile the same code.
+            apple=$rust windows=$rust
           fi
           if [ "$release" = true ]; then
             rust=true apple=true windows=true docker=true
+          fi
+          # A pull request, a release's included, runs the checks on Linux and
+          # builds nothing: main runs the rest, and what breaks only there is
+          # fixed forward.
+          if [ "$EVENT" = "pull_request" ]; then
+            apple=false windows=false docker=false
           fi
           {
             echo "rust=$rust"
@@ -318,16 +302,14 @@ jobs:
             mise run changelog --lint
           fi
 
-  # Clippy and the tests on macOS, in the profile pull requests build, so main
-  # saves the cache they start from. A release pull request also builds the
-  # release binary, unsigned, so a broken release build fails before the
-  # version merges. A release push is not checked again: its pull request and
-  # main's previous push were, and its build belongs to `macos-release`.
+  # Clippy and the tests on macOS, never on a pull request. A release runs
+  # them too, since it cancels the runs of the pushes before it, which may be
+  # the only ones that would have; its build belongs to `macos-release`.
   apple:
     name: Apple
     runs-on: macos-latest
     needs: changes
-    if: needs.changes.outputs.apple == 'true' && !(github.event_name != 'pull_request' && needs.changes.outputs.release == 'true')
+    if: needs.changes.outputs.apple == 'true'
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -344,8 +326,6 @@ jobs:
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: cargo test --all-features --locked
-      - if: ${{ !cancelled() && steps.cache.outcome == 'success' && needs.changes.outputs.release == 'true' }}
-        run: cargo build --release --locked
 
   # The static musl binaries, in release, once: the image is built from them
   # and a release attaches them. Built on the runners, each on its own
@@ -391,10 +371,9 @@ jobs:
 
   # The binaries above in a scratch image, for both architectures. Nothing in
   # it runs at build time, so neither architecture needs emulation, and there
-  # is no layer worth caching. A pull request builds it to prove it builds.
-  # Main pushes it under the commit, in parallel with the checks: nothing
-  # deploys a commit tag, and CD moves `main`, and a release's version tags
-  # and `latest`, onto it only once `Checks` has passed.
+  # is no layer worth caching. Main pushes it under the commit, in parallel
+  # with the checks: nothing deploys a commit tag, and CD moves `main`, and a
+  # release's version tags and `latest`, onto it only once `Checks` has passed.
   container:
     name: Container image
     runs-on: ubuntu-latest
@@ -466,13 +445,12 @@ jobs:
 
   # The glibc binaries, which only a release ships: `check` already compiles
   # the same code for Linux. They publish nothing, so they start alongside the
-  # checks, after `make-room` on main; a release pull request builds them
-  # too, so a broken release build fails before the version merges.
+  # checks, after `make-room`; a pull request never builds them.
   release-build:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.runner }}
     needs: [changes, make-room]
-    if: ${{ !cancelled() && needs.changes.outputs.release == 'true' && (needs.make-room.result == 'success' || needs.make-room.result == 'skipped') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' && (needs.make-room.result == 'success' || needs.make-room.result == 'skipped') }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
