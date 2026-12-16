@@ -1,0 +1,1 @@
+- **Pull requests run the checks on Linux and build nothing.** The macOS and Windows checks, the binaries and the image run on main, and a release runs the macOS checks itself rather than relying on its pull request.
