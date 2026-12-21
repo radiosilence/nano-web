@@ -479,13 +479,28 @@ jobs:
           path: ${{ matrix.name }}
           retention-days: ${{ github.event_name != 'pull_request' && needs.changes.outputs.release == 'true' && 90 || 7 }}
 
+  # Known vulnerabilities in the lockfile. An advisory can land on any day, so
+  # every push to main is audited and a pull request is not. A release waits for it through `Checks`.
+  # One that cannot be fixed yet is ignored in .cargo/audit.toml, with why.
+  audit:
+    name: Security Audit
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo install cargo-audit --locked --version 0.23.0
+      - run: cargo audit
+
   # The one status the ruleset requires. Skipped jobs are domains the change
   # does not touch and pass; anything failed or cancelled fails it.
   checks:
     name: Checks
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [changes, check, changelog, apple, image-build, container, windows, release-build]
+    needs: [changes, check, changelog, apple, image-build, container, windows, release-build, audit]
     if: always()
     steps:
       - env:
