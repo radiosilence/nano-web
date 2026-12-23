@@ -1,6 +1,6 @@
 [tools]
 rust = "latest"
 just = "latest"
-lefthook = "latest"
+hk = "2.18.0"
 actionlint = "1.7.12"
 shellcheck = "0.11.0"
