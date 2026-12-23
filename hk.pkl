@@ -1,0 +1,3 @@
+// The git hooks every Rust repository here shares: hk/rust.pkl in
+// radiosilence/repo-tools. `mise run setup:hooks` installs them.
+amends "hk:/git/github.com/radiosilence/repo-tools@~main/hk/rust.pkl"
