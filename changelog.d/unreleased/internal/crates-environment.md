@@ -1,0 +1,1 @@
+- **Only `main` can publish to crates.io.** The publish job runs in a GitHub environment that no other branch may use.
