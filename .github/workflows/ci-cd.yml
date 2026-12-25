@@ -649,6 +649,9 @@ jobs:
     # Every need having run, not merely not failed: a skipped job is not a
     # failure, and a release without one of its parts is not a release.
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.checks.result == 'success' && needs.container.result == 'success' && needs.image-build.result == 'success' && needs.release-build.result == 'success' && needs.windows.result == 'success' && needs.macos-release.result == 'success' && needs.changes.outputs.release == 'true' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    # crates.io trusts this environment, which only main may use. Without it a
+    # branch could edit this workflow and publish an unreviewed version.
+    environment: crates-io
     permissions:
       contents: read
       id-token: write

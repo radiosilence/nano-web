@@ -15,7 +15,7 @@ Static file server that loads a directory into memory at startup and serves each
 
 ## Releasing
 
-`mise run release patch|minor|major` (or an exact `X.Y.Z`), or the Release workflow, branches from main, bumps `Cargo.toml` and `Cargo.lock`, turns the unreleased fragments into the version and opens the release PR. Merging it is the release: CI publishes the crate, tags the image with the version, then creates the GitHub release with the binaries and the changelog section as notes. A push releases only when it changes the version and that version has no GitHub release yet; `gh workflow run ci-cd.yml` on main retries a release that failed part way, and the scheduled run does the same for any version left unreleased.
+`mise run release patch|minor|major` (or an exact `X.Y.Z`), or the Release workflow, branches from main, bumps `Cargo.toml` and `Cargo.lock`, turns the unreleased fragments into the version and opens the release PR. Merging it is the release: CI publishes the crate, tags the image with the version, then creates the GitHub release with the binaries and the changelog section as notes. A push releases only when it changes the version and that version has no GitHub release yet; `gh workflow run ci-cd.yml` on main retries a release that failed part way, and the scheduled run does the same for any version left unreleased. The crate job runs in the `crates-io` environment, which only `main` may use and which crates.io requires, so no other branch can publish.
 
 ## Check
 
