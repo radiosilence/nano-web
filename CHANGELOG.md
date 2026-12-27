@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.1
+
+### Internal
+
+- **Pull requests run the checks on Linux and build nothing.** The macOS and Windows checks, the binaries and the image run on main, and a release runs the macOS checks itself rather than relying on its pull request.
+- **Dependencies are updated.** Every crate moves to its newest compatible release that is at least three days old. `cargo audit` now runs on every push to `main`, and a release waits for it.
+- **Git hooks shared from repo-tools.** `hk.pkl` replaces `lefthook.yml` and amends the hooks every Rust repository uses, so a fix to them reaches this one without a pull request. Commits now set unstaged changes aside while formatting, and check staged workflows and scripts with actionlint and shellcheck. Run `mise run setup:hooks` to install them.
+- **Only `main` can publish to crates.io.** The publish job runs in a GitHub environment that no other branch may use.
+
 ## 1.6.0
 
 ### Changed
