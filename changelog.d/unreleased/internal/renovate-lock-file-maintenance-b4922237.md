@@ -1,0 +1,1 @@
+- **Cargo dependencies updated.** Every crate in the lockfile moves to its newest compatible release.
