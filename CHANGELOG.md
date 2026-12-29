@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.6.2
+
+### Internal
+
+- **Cargo dependencies updated.** `tokio`.
+- **Cargo dependencies updated.** `walkdir`.
+
 ## 1.6.1
 
 ### Internal
