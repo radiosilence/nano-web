@@ -120,7 +120,13 @@ impl NanoWeb {
         let routes: Vec<_> = file_paths
             .par_iter()
             .filter_map(|(file_path, metadata)| {
-                match self.create_route(file_path, metadata, public_dir, config_prefix) {
+                let route = metadata
+                    .modified()
+                    .map_err(anyhow::Error::from)
+                    .and_then(|modified| {
+                        self.create_route(file_path, modified, public_dir, config_prefix)
+                    });
+                match route {
                     Ok((url_path, route)) => Some((url_path, route)),
                     Err(e) => {
                         error!("Failed to create route for {:?}: {}", file_path, e);
@@ -182,13 +188,12 @@ impl NanoWeb {
     fn create_route(
         &self,
         file_path: &Path,
-        metadata: &std::fs::Metadata,
+        modified: SystemTime,
         public_dir: &Path,
         config_prefix: &str,
     ) -> Result<(Arc<str>, CachedRoute)> {
         let content = std::fs::read(file_path)?;
 
-        let modified = metadata.modified()?;
         let mime_config = get_mime_config(file_path);
 
         // Apply templating if needed
@@ -370,7 +375,7 @@ impl NanoWeb {
 
         debug!("Refreshing route: {:?}", file_path);
         let (new_url, new_route) =
-            self.create_route(&file_path, &metadata, public_dir, config_prefix)?;
+            self.create_route(&file_path, modified, public_dir, config_prefix)?;
         self.register_route(new_url, new_route);
         Ok(true)
     }

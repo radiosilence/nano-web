@@ -47,7 +47,7 @@ tokio = { version = "1.53", features = [
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 urlencoding = "2.1"
-walkdir = "2.5"
+walkdir = "3.0"
 zstd = "0.14"
 
 [dev-dependencies]
